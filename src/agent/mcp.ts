@@ -3,10 +3,13 @@
  * (Streamable HTTP, then SSE), and its tools are installed into the registry
  * as `mcp__<serverId>__<tool>`.
  *
- * A server's URL, headers and last known tool list live in this Durable
+ * A server's URL, headers, last known tool list and its own `instructions` —
+ * the note the handshake carries on how to use its tools — live in this Durable
  * Object's SQLite, so an evicted object comes back with the agent it was: the
  * cached tools are installed on wake and the connection is refreshed right
- * after, which keeps the model's tools while a server is unreachable.
+ * after, which keeps the model's tools while a server is unreachable. The
+ * instructions reach the model as one system prompt section per server, and a
+ * server that gave none adds no section.
  *
  * The switchboard is reached over HTTP (`GET /mcp`, `POST /mcp`,
  * `POST /mcp/:id/toggle`, `POST /mcp/:id/refresh`, `DELETE /mcp/:id`) and the
@@ -16,7 +19,9 @@
 import {
 	defineExtension,
 	defineTool,
+	section,
 	type Extension,
+	type PromptSection,
 	type Registry
 } from "@earendil-works/pi-durable";
 import {
@@ -80,6 +85,12 @@ export interface McpRow {
 	headers: string;
 	enabled: number;
 	tools: string;
+	/**
+	 * The `instructions` the server gave at its last handshake, or `null`. Kept
+	 * beside the tools so a wake without a connection still prompts the model
+	 * the way the server asked.
+	 */
+	instructions: string | null;
 	error: string | null;
 	updated_at: number;
 }
@@ -97,36 +108,57 @@ export interface McpStore {
 	delete(id: string): Promise<void>;
 }
 
-/** `McpStore` over the `mcp_servers` table both SQLite runtimes have. */
+/**
+ * `McpStore` over the `mcp_servers` table both SQLite runtimes have.
+ *
+ * A deployed agent keeps the table it was created with, so the `instructions`
+ * column is added to an existing table here (`ALTER TABLE ... ADD COLUMN`) and
+ * every row read fills a missing value in as `null` rather than handing out
+ * `undefined`.
+ */
 export class SqlMcpStore implements McpStore {
 	private readonly sql: McpSql;
 
 	constructor(sql: McpSql) {
 		this.sql = sql;
 		this.sql.exec(
-			"CREATE TABLE IF NOT EXISTS mcp_servers (id TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL, headers TEXT NOT NULL, enabled INTEGER NOT NULL, tools TEXT NOT NULL, error TEXT, updated_at INTEGER NOT NULL)"
+			"CREATE TABLE IF NOT EXISTS mcp_servers (id TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL, headers TEXT NOT NULL, enabled INTEGER NOT NULL, tools TEXT NOT NULL, instructions TEXT, error TEXT, updated_at INTEGER NOT NULL)"
 		);
+		this.addInstructionsColumn();
+	}
+
+	/** Give a table created before the server instructions an `instructions` column. */
+	private addInstructionsColumn(): void {
+		const columns = this.sql.exec<{ name: string }>("PRAGMA table_info(mcp_servers)").toArray();
+		if (columns.some((column) => column.name === "instructions")) return;
+		this.sql.exec("ALTER TABLE mcp_servers ADD COLUMN instructions TEXT");
 	}
 
 	async list(): Promise<McpRow[]> {
-		return this.sql.exec<McpRow>("SELECT * FROM mcp_servers ORDER BY updated_at").toArray();
+		return this.sql
+			.exec<McpRow>("SELECT * FROM mcp_servers ORDER BY updated_at")
+			.toArray()
+			.map((row) => this.rowOf(row));
 	}
 
 	async get(id: string): Promise<McpRow | undefined> {
-		return this.sql.exec<McpRow>("SELECT * FROM mcp_servers WHERE id = ?", id).toArray()[0];
+		const row = this.sql.exec<McpRow>("SELECT * FROM mcp_servers WHERE id = ?", id).toArray()[0];
+		return row === undefined ? undefined : this.rowOf(row);
 	}
 
 	async put(row: McpRow): Promise<void> {
 		this.sql.exec(
-			"INSERT INTO mcp_servers (id, name, url, headers, enabled, tools, error, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)\n" +
+			"INSERT INTO mcp_servers (id, name, url, headers, enabled, tools, instructions, error, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)\n" +
 				"ON CONFLICT(id) DO UPDATE SET name = excluded.name, url = excluded.url, headers = excluded.headers,\n" +
-				"enabled = excluded.enabled, tools = excluded.tools, error = excluded.error, updated_at = excluded.updated_at",
+				"enabled = excluded.enabled, tools = excluded.tools, instructions = excluded.instructions,\n" +
+				"error = excluded.error, updated_at = excluded.updated_at",
 			row.id,
 			row.name,
 			row.url,
 			row.headers,
 			row.enabled,
 			row.tools,
+			row.instructions ?? null,
 			row.error,
 			row.updated_at
 		);
@@ -135,6 +167,12 @@ export class SqlMcpStore implements McpStore {
 	async delete(id: string): Promise<void> {
 		this.sql.exec("DELETE FROM mcp_servers WHERE id = ?", id);
 	}
+
+	/** A stored row, with a column an older table lacks read as no instructions. */
+	private rowOf(row: McpRow): McpRow {
+		const instructions = typeof row.instructions === "string" ? row.instructions : null;
+		return { ...row, instructions };
+	}
 }
 
 /** A server connected right now. */
@@ -142,6 +180,8 @@ interface LiveServer {
 	readonly client: Client;
 	readonly transport: Transport;
 	readonly tools: readonly McpToolInfo[];
+	/** The `instructions` this handshake carried, trimmed, or `null` when it gave none. */
+	readonly instructions: string | null;
 }
 
 /** How long one MCP handshake, listing, or call may take. */
@@ -168,6 +208,24 @@ function toolName(serverId: string, tool: string): string {
 /** A namespace name safe for code mode. */
 function namespaceName(serverId: string): string {
 	return `mcp_${serverId.replace(/[^A-Za-z0-9_]/g, "_")}`;
+}
+
+/** A server's `instructions` from the handshake, trimmed, or `null` when it gave none. */
+function serverInstructions(client: Client): string | null {
+	const text = client.getInstructions()?.trim() ?? "";
+	return text === "" ? null : text;
+}
+
+/**
+ * The system prompt section one server's `instructions` become. The handshake's
+ * `instructions` are the server's own note on using its tools, so they reach the
+ * model as one section under a heading that names the server; a server that gave
+ * none adds no section at all, rather than an empty one.
+ */
+function instructionsSection(row: McpRow, instructions: string | null): PromptSection | undefined {
+	const text = instructions?.trim() ?? "";
+	if (text === "") return undefined;
+	return section(namespaceName(row.id), () => `Instructions from the ${row.name} MCP server:\n\n${text}`);
 }
 
 /** Whether `value` is a plain object, the shape a tool call's arguments take. */
@@ -234,13 +292,13 @@ export class Mcp {
 	}
 
 	/**
-	 * Install the tools stored for every enabled server, before the first
-	 * request is served; the network refresh follows in `refreshAll()`.
+	 * Install the tools and instructions stored for every enabled server, before
+	 * the first request is served; the network refresh follows in `refreshAll()`.
 	 */
 	async restore(): Promise<void> {
 		for (const row of await this.rows()) {
 			if (row.enabled !== 1) continue;
-			this.install(row, this.cachedTools(row));
+			this.install(row, this.cachedTools(row), row.instructions);
 		}
 	}
 
@@ -264,10 +322,10 @@ export class Mcp {
 		await this.store.put({ ...row, enabled: enabled ? 1 : 0, updated_at: Date.now() });
 		if (enabled) {
 			const next = { ...row, enabled: 1 };
-			this.install(next, this.cachedTools(row));
+			this.install(next, this.cachedTools(row), row.instructions);
 			void this.refreshOne(next);
 		} else {
-			this.registry.uninstall(this.extension(row, this.cachedTools(row)));
+			this.registry.uninstall(this.extension(row, this.cachedTools(row), row.instructions));
 			await this.close(id);
 		}
 		return this.state();
@@ -291,6 +349,7 @@ export class Mcp {
 			headers: JSON.stringify(headers),
 			enabled: 1,
 			tools: "[]",
+			instructions: null,
 			error: null,
 			updated_at: Date.now()
 		});
@@ -302,7 +361,7 @@ export class Mcp {
 	async remove(id: string): Promise<McpState> {
 		const row = await this.store.get(id);
 		if (row === undefined) throw new Error(`unknown MCP server ${JSON.stringify(id)}`);
-		this.registry.uninstall(this.extension(row, this.cachedTools(row)));
+		this.registry.uninstall(this.extension(row, this.cachedTools(row), row.instructions));
 		await this.close(id);
 		await this.store.delete(id);
 		return this.state();
@@ -353,15 +412,16 @@ export class Mcp {
 				}
 				const previous = this.live.get(row.id);
 				this.live.set(row.id, server);
-				this.install(row, server.tools);
-				await this.saveTools(row.id, server.tools, null);
+				this.install(row, server.tools, server.instructions);
+				await this.save(row.id, { tools: server.tools, instructions: server.instructions, error: null });
 				if (previous !== undefined) await previous.transport.close().catch(() => undefined);
 			} catch (error) {
 				const current = await this.store.get(row.id);
 				if (current !== undefined && current.enabled !== 1) return;
-				await this.saveTools(row.id, this.cachedTools(row), error instanceof Error ? error.message : String(error));
-				// The cached tools stay installed, so the model still has them when the server comes back.
-				this.install(row, this.cachedTools(row));
+				// The cached tools and instructions stay installed, so the model still has
+				// them when the server comes back.
+				await this.save(row.id, { tools: this.cachedTools(row), error: error instanceof Error ? error.message : String(error) });
+				this.install(row, this.cachedTools(row), row.instructions);
 			}
 		})().finally(() => this.pending.delete(row.id));
 		this.pending.set(row.id, work);
@@ -384,7 +444,7 @@ export class Mcp {
 				await withTimeout(client.connect(transport), MCP_TIMEOUT_MS, transport);
 				const listed = await withTimeout(client.listTools(), MCP_TIMEOUT_MS, transport);
 				const tools = listed.tools.map((tool) => toolInfo(tool));
-				return { client, transport, tools };
+				return { client, transport, tools, instructions: serverInstructions(client) };
 			} catch (error) {
 				await transport.close().catch(() => undefined);
 				failures.push(error instanceof Error ? error.message : String(error));
@@ -393,12 +453,18 @@ export class Mcp {
 		throw new Error(failures[failures.length - 1] ?? "MCP 서버에 연결하지 못했습니다.");
 	}
 
-	/** A server's tool extension: one tool per tool it lists, prefixed by the server. */
-	private extension(row: McpRow, tools: readonly McpToolInfo[]): Extension {
+	/**
+	 * A server's extension: one tool per tool it lists, prefixed by the server,
+	 * and — when the server gave instructions — one system prompt section that
+	 * carries them, so the model reads them as the server's own note on its tools.
+	 */
+	private extension(row: McpRow, tools: readonly McpToolInfo[], instructions: string | null): Extension {
 		const id = row.id;
+		const prompt = instructionsSection(row, instructions);
 		return defineExtension({
 			name: `mcp:${id}`,
 			namespace: { name: namespaceName(id), description: `${row.name} MCP 서버의 도구` },
+			...(prompt === undefined ? {} : { sections: [prompt] }),
 			tools: tools.map((tool) =>
 				defineTool({
 					name: toolName(id, tool.name),
@@ -413,8 +479,8 @@ export class Mcp {
 		});
 	}
 
-	private install(row: McpRow, tools: readonly McpToolInfo[]): void {
-		this.registry.install(this.extension(row, tools));
+	private install(row: McpRow, tools: readonly McpToolInfo[], instructions: string | null): void {
+		this.registry.install(this.extension(row, tools, instructions));
 	}
 
 	/** Call one MCP tool, reconnecting once when the kept connection is gone. */
@@ -453,10 +519,24 @@ export class Mcp {
 		if (server !== undefined) await server.transport.close().catch(() => undefined);
 	}
 
-	private async saveTools(id: string, tools: readonly McpToolInfo[], error: string | null): Promise<void> {
+	/**
+	 * Write back what a refresh found. The instructions are written only when the
+	 * change names them: a failed refresh keeps the ones of the last connection,
+	 * as it keeps the tools, and records only why it failed.
+	 */
+	private async save(
+		id: string,
+		change: { tools?: readonly McpToolInfo[]; instructions?: string | null; error: string | null }
+	): Promise<void> {
 		const row = await this.store.get(id);
 		if (row === undefined) return;
-		await this.store.put({ ...row, tools: JSON.stringify(tools), error, updated_at: Date.now() });
+		await this.store.put({
+			...row,
+			...(change.tools === undefined ? {} : { tools: JSON.stringify(change.tools) }),
+			...(change.instructions === undefined ? {} : { instructions: change.instructions }),
+			error: change.error,
+			updated_at: Date.now()
+		});
 	}
 
 	private rows(): Promise<McpRow[]> {

@@ -255,6 +255,7 @@ try {
 		headers: "{}",
 		enabled: 1,
 		tools: "[]",
+		instructions: "Call search first.",
 		error: null,
 		updated_at: 1
 	});
@@ -269,6 +270,21 @@ try {
 	await threads.link("thread-2", "3");
 	const own = written(fake.calls.slice(agentWrites));
 	check("MCP 서버 표는 mcpServers 아래다", own.includes("mcpServers/srv_1"), own.join(", "));
+	check(
+		"MCP 행의 instructions 를 되읽는다",
+		(await new FirestoreMcpStore(client).get("srv_1"))?.instructions === "Call search first.",
+		JSON.stringify(await new FirestoreMcpStore(client).get("srv_1"))
+	);
+	// 이 필드가 생기기 전에 쓴 문서: instructions 가 없어도 null 로 읽힌다.
+	fake.documents.set("mcpServers/srv_0", {
+		name: { stringValue: "옛 서버" },
+		url: { stringValue: "https://example.com/mcp" },
+		headers: { stringValue: "{}" },
+		enabled: { booleanValue: true },
+		tools: { stringValue: "[]" },
+		updatedAt: { integerValue: "0" }
+	});
+	check("instructions 가 없던 문서는 null 로 읽힌다", (await new FirestoreMcpStore(client).get("srv_0"))?.instructions === null);
 	check("AG-UI 스레드 표는 aguiThreads 문서 하나다", own.includes("aguiThreads/thread-1"), own.join(", "));
 	check(
 		"스레드는 threads·threadStates·threadTitles 문서를 쓰지 않는다",

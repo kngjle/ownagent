@@ -1826,6 +1826,7 @@ export class FirestoreMcpStore implements McpStore {
 				headers: row.headers,
 				enabled: row.enabled === 1,
 				tools: row.tools,
+				instructions: row.instructions,
 				error: row.error,
 				updatedAt: row.updated_at
 			})
@@ -1843,6 +1844,7 @@ export class FirestoreMcpStore implements McpStore {
 		if (typeof name !== "string" || typeof url !== "string") return undefined;
 		const headers = fields.headers;
 		const tools = fields.tools;
+		const instructions = fields.instructions;
 		const error = fields.error;
 		const updatedAt = fields.updatedAt;
 		return {
@@ -1852,6 +1854,7 @@ export class FirestoreMcpStore implements McpStore {
 			headers: typeof headers === "string" ? headers : "{}",
 			enabled: fields.enabled === true ? 1 : 0,
 			tools: typeof tools === "string" ? tools : "[]",
+			instructions: typeof instructions === "string" ? instructions : null,
 			error: typeof error === "string" ? error : null,
 			updated_at: typeof updatedAt === "number" ? updatedAt : 0
 		};
