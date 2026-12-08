@@ -296,7 +296,7 @@ no model to answer with until its owner saves a key in the model sheet.
 | `POST /settings/model` | Choose the default model (`{ model }`) — listed or a custom id |
 | `POST /run` | One AG-UI 1.0 run: `threadId`, `runId`, `messages` in; SSE events out (with `Accept: application/json`, `202 { threadId, runId, operationId }` and the run continues in the background) |
 | `GET /threads` | Recent threads (conversations), oldest first, each by the `threadId` a run was made on and named by its first prompt — read from the thread store, never from a transcript |
-| `GET /threads/:id` | One conversation's transcript and state — the newest 50 entries, or `?limit=` up to 500. With `Accept: text/event-stream`: a `MESSAGES_SNAPSHOT` and `STATE_SNAPSHOT` of the stored thread, then every event of a run on it, live |
+| `GET /threads/:id` | One conversation's transcript and state — the newest 50 messages you and the agent wrote (tool calls and their results stay with the live turn), or `?limit=` up to 500. With `Accept: text/event-stream`: a `MESSAGES_SNAPSHOT` and `STATE_SNAPSHOT` of the stored thread, then every event of a run on it, live |
 | `POST /threads/:id/abort` | Stop the turn that thread is running (`{ aborted: true }` once it has ended; `404` for a thread with no conversation) |
 | `GET /_export` | The agent's whole state as one JSON snapshot |
 | `POST /_import` | Restore a snapshot (records already present are skipped; extension switches and settings are re-applied) |

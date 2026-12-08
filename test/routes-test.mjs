@@ -5,6 +5,8 @@
 //  - `AgUiStream` 이 내는 이벤트의 순서 (RUN_STARTED → 추론 → 답 → RUN_FINISHED).
 //  - `/run` 이 `MESSAGES_SNAPSHOT` 없이 상태 스냅샷만 보낸다.
 //  - 두 번째 `/run` 이 이전 턴의 `toolResult` 를 다시 내지 않는다.
+//  - `GET /threads/:id` 가 실제 대화(user 와 글이 있는 assistant)만, 최근 50개를 준다
+//    — 오래 도구를 부른 턴도 50개 창을 잡아먹지 않고, `?limit` 은 대화 메시지를 센다.
 //  - `/run`·`/threads`·`/health` 의 응답 코드.
 import {
 	AgUiStream,
@@ -128,6 +130,33 @@ const messages = agUiMessages([
 	}
 ]);
 check("기록은 AG-UI 메시지가 된다", messages.length === 1 && messages[0].role === "user" && messages[0].content === "안녕", JSON.stringify(messages));
+const working = agUiMessages([
+	{
+		id: 5,
+		conversationId: 2,
+		kind: "assistant",
+		model: [{ role: "assistant", content: [{ type: "toolCall", id: "c1", name: "echo", arguments: {} }], timestamp: 2 }]
+	},
+	{
+		id: 6,
+		conversationId: 2,
+		kind: "tool",
+		model: [
+			{ role: "toolResult", toolCallId: "c1", toolName: "echo", content: [{ type: "text", text: "결과" }], timestamp: 3 }
+		]
+	},
+	{
+		id: 7,
+		conversationId: 2,
+		kind: "assistant",
+		model: [{ role: "assistant", content: [{ type: "text", text: "답" }], timestamp: 4 }]
+	}
+]);
+check(
+	"도구 호출·도구 결과는 기록에 남지 않는다",
+	working.length === 1 && working[0].content === "답" && !("toolCalls" in working[0]),
+	JSON.stringify(working)
+);
 check("대화 id 규칙은 숫자만", CONVERSATION_ID.test("12") && !CONVERSATION_ID.test("abc") && !CONVERSATION_ID.test("0"));
 
 // ── Dialogue history (`GET /threads/:id`) ───────────────────────────────
@@ -236,6 +265,123 @@ check(
 	"history: a large limit is capped at 500",
 	capped.messages.length === 500 && capped.messages[0].content === "m100",
 	String(capped.messages.length)
+);
+
+// ── History is the conversation, not the turn's working ─────────────────
+// A turn that called tools for a while leaves an assistant message per call and
+// a tool result per answer in the transcript. A reopened conversation shows what
+// was said, so neither reaches `GET /threads/:id`, and neither takes a slot of
+// the newest window a long turn would otherwise fill.
+const chatCall = (id, callId) => ({
+	id,
+	conversationId: 1,
+	kind: "assistant",
+	model: [{ role: "assistant", timestamp: id, content: [{ type: "toolCall", id: callId, name: "echo", arguments: { text: `call ${id}` } }] }]
+});
+const chatResult = (id, callId) => ({
+	id,
+	conversationId: 1,
+	kind: "tool",
+	model: [{ role: "toolResult", toolCallId: callId, toolName: "echo", content: [{ type: "text", text: "done" }], timestamp: id }]
+});
+const chatText = (id, role, text) => ({
+	id,
+	conversationId: 1,
+	kind: role,
+	model: [{ role, timestamp: id, content: [{ type: "text", text }] }]
+});
+
+const longRun = [
+	chatText(200, "user", "배포 상태 알려줘"),
+	...Array.from({ length: 60 }, (_, index) => [chatCall(201 + index * 2, `call-${index}`), chatResult(202 + index * 2, `call-${index}`)]).flat(),
+	chatText(400, "assistant", "모두 정상입니다")
+];
+const busy = fakeAgent({ "3": longRun }, {}, {});
+const busyHistory = await busy.agent.threadHistory("3");
+check(
+	"history: 도구 호출이 60번 이어져도 실제 대화만 온다",
+	busyHistory.messages.map((message) => `${message.role}:${message.content}`).join("|") === "user:배포 상태 알려줘|assistant:모두 정상입니다",
+	JSON.stringify(busyHistory.messages)
+);
+check(
+	"history: tool 메시지도 toolCalls 도 실리지 않는다",
+	busyHistory.messages.every((message) => message.role !== "tool" && !("toolCalls" in message) && !("toolCallId" in message)),
+	JSON.stringify(busyHistory.messages)
+);
+
+const chatty = fakeAgent(
+	{
+		"4": Array.from({ length: 60 }, (_, index) => [
+			chatText(500 + index * 4, "user", `q${index}`),
+			chatCall(501 + index * 4, `c${index}`),
+			chatResult(502 + index * 4, `c${index}`),
+			chatText(503 + index * 4, "assistant", `a${index}`)
+		]).flat()
+	},
+	{},
+	{}
+);
+const chatDefault = await chatty.agent.threadHistory("4");
+check(
+	"history: 기본 50은 대화 메시지 50개다",
+	chatDefault.messages.length === 50 && chatDefault.messages[0].content === "q35" && chatDefault.messages.at(-1).content === "a59",
+	JSON.stringify(chatDefault.messages.map((message) => message.content))
+);
+const chatSliced = await chatty.agent.threadHistory("4", 2);
+check(
+	"history: ?limit 은 대화 메시지를 센다",
+	chatSliced.messages.map((message) => `${message.role}:${message.content}`).join("|") === "user:q59|assistant:a59",
+	JSON.stringify(chatSliced.messages)
+);
+check(
+	"history: 잘라 읽어도 겹치는 메시지의 id 는 같다",
+	chatSliced.messages.every((message) => chatDefault.messages.some((seen) => seen.id === message.id && seen.content === message.content)),
+	JSON.stringify(chatSliced.messages)
+);
+
+const mixedChat = await fakeAgent(
+	{
+		"5": [
+			{
+				id: 600,
+				conversationId: 1,
+				kind: "system",
+				model: [{ role: "system", content: [{ type: "text", text: "system prompt" }], timestamp: 600 }]
+			},
+			chatText(601, "user", "안녕"),
+			{
+				id: 602,
+				conversationId: 1,
+				kind: "assistant",
+				model: [{ role: "assistant", timestamp: 602, content: [{ type: "thinking", thinking: "곰곰" }] }]
+			},
+			{
+				id: 603,
+				conversationId: 1,
+				kind: "assistant",
+				model: [
+					{
+						role: "assistant",
+						timestamp: 603,
+						content: [
+							{ type: "text", text: "도구를 써 볼게요" },
+							{ type: "toolCall", id: "call-mixed", name: "echo", arguments: {} }
+						]
+					}
+				]
+			},
+			chatResult(604, "call-mixed"),
+			chatText(605, "assistant", "끝났습니다")
+		]
+	},
+	{},
+	{}
+).agent.threadHistory("5");
+check(
+	"history: system 과 생각만 있는 답은 빠지고, 글이 있는 답은 남는다",
+	mixedChat.messages.map((message) => `${message.role}:${message.content}`).join("|") ===
+		"user:안녕|assistant:도구를 써 볼게요|assistant:끝났습니다",
+	JSON.stringify(mixedChat.messages)
 );
 
 // ── A run's events ──────────────────────────────────────────────────────

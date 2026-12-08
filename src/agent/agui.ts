@@ -38,20 +38,14 @@ interface AgUiResume {
 	payload?: unknown;
 }
 
-/** An AG-UI message, as `GET /threads/:id` returns a conversation's transcript. */
+/**
+ * An AG-UI message, as `GET /threads/:id` returns a conversation's transcript:
+ * something the user said or something the assistant answered in words.
+ */
 export interface AgUiMessage {
 	id: string;
-	role: "developer" | "system" | "user" | "assistant" | "tool";
-	content?: string;
-	toolCallId?: string;
-	toolCalls?: AgUiToolCall[];
-}
-
-/** A tool call inside an AG-UI assistant message. */
-interface AgUiToolCall {
-	id: string;
-	type: "function";
-	function: { name: string; arguments: string };
+	role: "user" | "assistant";
+	content: string;
 }
 
 /** One RFC 6902 JSON Patch operation, as `STATE_DELTA` and `ACTIVITY_DELTA` carry it. */
@@ -390,43 +384,30 @@ export function usageOf(entries: readonly EntryRecord[]): AgUiUsage | undefined 
 }
 
 /**
- * A transcript as AG-UI messages: one per model message, newest window of the
- * conversation. IDs are stable per entry, so a client can reconcile a snapshot with
- * what it already shows.
+ * A transcript as the conversation a client reopens: the user's messages and the
+ * assistant's answers that carry text, one AG-UI message each.
+ *
+ * What a turn only did to reach its answer stays out — the system prompt, the
+ * assistant messages that asked for tool calls, and what the tools answered.
+ * A live turn draws its tool calls and results from its own events, so a
+ * reopened conversation needs the conversation alone; and a turn that made tool
+ * calls for a while would otherwise fill a client's newest window with its
+ * working and push the messages behind it out.
+ *
+ * IDs are stable per entry and per model message, so a client can reconcile a
+ * snapshot with what it already shows.
  */
 export function agUiMessages(entries: readonly EntryRecord[]): AgUiMessage[] {
 	const messages: AgUiMessage[] = [];
 	for (const entry of entries) {
 		const model = entry.model ?? [];
 		for (const [index, message] of model.entries()) {
-			const id = `m-${entry.id}-${index}`;
-			if (message.role === "toolResult") {
-				messages.push({
-					id,
-					role: "tool",
-					content: contentText(message.content, "\n"),
-					toolCallId: message.toolCallId
-				});
-				continue;
-			}
-			if (message.role === "assistant") {
-				const content = contentText(message.content, "");
-				const toolCalls: AgUiToolCall[] = [];
-				for (const part of message.content) {
-					if (part.type !== "toolCall") continue;
-					toolCalls.push({
-						id: part.id,
-						type: "function",
-						function: { name: part.name, arguments: JSON.stringify(part.arguments) }
-					});
-				}
-				if (content === "" && toolCalls.length === 0) continue;
-				const assistant: AgUiMessage = { id, role: "assistant", content };
-				if (toolCalls.length > 0) assistant.toolCalls = toolCalls;
-				messages.push(assistant);
-				continue;
-			}
-			messages.push({ id, role: message.role, content: contentText(message.content, "\n") });
+			if (message.role !== "user" && message.role !== "assistant") continue;
+			const content = contentText(message.content, message.role === "assistant" ? "" : "\n");
+			// An assistant message with no text is a step of the turn's working
+			// (tool calls, or thinking alone), not something the user was told.
+			if (message.role === "assistant" && content === "") continue;
+			messages.push({ id: `m-${entry.id}-${index}`, role: message.role, content });
 		}
 	}
 	return messages;
