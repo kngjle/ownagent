@@ -2,10 +2,10 @@
 
 **A lightweight, extensible, portable AI agent that stays yours.**
 
-Everything that makes the agent itself — conversations, memory, documents, AG-UI threads,
-provider keys, MCP servers and extension switches — lives in one portable format. Run the same
-agent on Cloudflare Workers, on Cloud Run, or as a plain Node process, and move it intact between
-them with no lock-in. A CLI creates, moves, and upgrades it; the rest is the agent itself.
+The agent's state — conversations, memory, documents, AG-UI threads, provider keys, MCP servers
+and extension settings — lives in one portable format. Run the same agent on Cloudflare Workers, on
+Cloud Run, or as a plain Node process, and move it between them without lock-in. A CLI creates,
+moves, and upgrades it; the rest is the agent itself.
 
 Create one in a single command:
 
@@ -19,31 +19,32 @@ npx ownagent create myagent
 ## Features
 
 **1. Portable state, no lock-in.**
-The agent keeps everything that makes it itself — conversations, memory and documents, AG-UI
-threads and their titles, remote MCP servers, extension switches, and the provider setup with its
-saved keys — as one JSON document that `GET /_export` hands out and `POST /_import` writes back
-through the same `Storage.commit()` path the agent always writes through. That is why a Durable
-Object's SQLite, a server's SQLite file and Cloud Run's Firestore all take it. `ownagent move`
-chains export, create and import, so the agent moves intact between Cloudflare, Cloud Run and your
-own server, in either direction. Because that document carries the saved provider keys and the MCP
-header values as they are, each call is the token-guarded one for the agent it reaches: `/_export`
-answers to the source's own `AUTH_TOKEN`, `/_import` to the destination's, each sent as
-`Authorization: Bearer`, over HTTPS on Cloudflare and Cloud Run (a `server` agent is called on the
-address it was created with, so a TLS proxy in front of it makes that leg HTTPS too). The
-destination is a new agent with its own `AUTH_TOKEN` while the source keeps its own — no token
-crosses platforms, only the state does.
+The agent keeps its state — conversations, memory and documents, AG-UI threads and their titles,
+remote MCP servers, extension switches, and the provider setup with its saved keys — as one JSON
+document that `GET /_export` hands out and `POST /_import` writes back through the same
+`Storage.commit()` path the agent always writes through. That is why a Durable Object's SQLite, a
+server's SQLite file and Cloud Run's Firestore all take it. `ownagent move` chains export, create
+and import, so the agent's state moves between Cloudflare, Cloud Run and your own server, in either
+direction. Because that document carries the saved provider keys and the MCP header values as they
+are, each call is the token-guarded one for the agent it reaches: `/_export` answers to the source's
+own `AUTH_TOKEN`, `/_import` to the destination's, each sent as `Authorization: Bearer`, over HTTPS
+on Cloudflare and Cloud Run (a `server` agent is called on the address it was created with, so a TLS
+proxy in front of it makes that leg HTTPS too). The destination is a new agent with its own
+`AUTH_TOKEN` while the source keeps its own — no token crosses platforms, only the state does.
+Package extension code is the one part of the agent the snapshot does not carry: the list is recorded
+with the deployment, and `move` re-bundles it at the destination, while the extension switches and
+their settings travel inside the snapshot.
 
 **2. Runs lightly anywhere — from free tiers up.**
 One small runtime: [`pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable) memory
 and the standard **AG-UI** protocol (`POST /run`, SSE) in one bundle — 5.4 MB for the Worker, 7.7 MB
-for the Node server, dependencies and all (918 KB / 1.6 MB gzipped), far under a Worker's 64 MiB
-script limit. That is the bundle on disk; the memory the process needs is a separate matter, and it
-is small too. With no RAG pipeline, no workflow engine and no browser automation, it runs inside the
-128 MB a Worker isolate is given (its Durable Object shares that limit) and inside the 512 MiB
-Cloud Run instance `create` deploys. So an agent starts on the free serverless tiers without paying
-beyond their allowances, and the same agent answers on a paid provider's model or runs on a server
-of your own when you need more. Point any AG-UI client at it, or use the single-page web chat it
-serves at `/` — no build step, no CDN.
+for the Node server, dependencies and all (918 KB / 1.6 MB gzipped), under Cloudflare Workers'
+64 MiB script limit. With no RAG pipeline, no workflow engine or browser automation, the runtime is
+designed to stay lightweight. It targets a 128 MB Worker isolate and a 512 MiB Cloud Run instance.
+So an agent starts on the free serverless tiers for light use, while model usage through an external
+provider is billed by that provider on its own account; the same agent runs on a server of your own
+when you need more. Point any AG-UI client at it, or use the single-page web chat it serves at `/` —
+no build step, no CDN.
 
 **3. A minimal core, extended with Extensions and MCP.**
 An agent starts with no extensions installed, so no tool reaches the model until you add one. A
@@ -517,8 +518,10 @@ src/
 
 - `pi-durable` is experimental. Its storage format is not guaranteed compatible across minor
   versions, so this package pins the `@earendil-works/*` packages to exact versions.
-- Costs are zero within the free tiers (Workers AI, Cloud Run and Firestore monthly allowances) and
-  billed only for what goes beyond them.
+- Costs are separate: the infrastructure stays within the platforms' free-tier allowances for light
+  use (Workers AI, Cloud Run and Firestore monthly allowances), and the platform bills what goes
+  beyond them. Model API usage through an external provider (Google, Anthropic, OpenAI, OpenRouter)
+  is billed by that provider, not by the platform.
 - On `cf`, the agent's settings (including `AUTH_TOKEN`) are Worker **vars**, not secrets: that is
   what lets `upgrade` keep them and `move` read them. They are not public — a Worker's vars are only
   visible to your own Cloudflare account — but the dashboard shows the token in plain text, so treat
