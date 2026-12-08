@@ -1,12 +1,11 @@
 # OwnAgent
 
-**A small AI agent that stays yours, wherever it runs.**
+**A lightweight, extensible, portable AI agent that stays yours.**
 
-OwnAgent is a lightweight, portable AI agent. Everything that makes it itself — conversations,
-memory, documents, AG-UI threads, provider keys, MCP servers and extension switches — is kept in
-one clean, portable format, so the same agent runs on Cloudflare Workers, on Cloud Run, or as a
-plain Node process, and moves between them intact with no lock-in. A small CLI creates that agent,
-moves it and upgrades its code; the rest is the agent itself.
+Everything that makes the agent itself — conversations, memory, documents, AG-UI threads,
+provider keys, MCP servers and extension switches — lives in one portable format. Run the same
+agent on Cloudflare Workers, on Cloud Run, or as a plain Node process, and move it intact between
+them with no lock-in. A CLI creates, moves, and upgrades it; the rest is the agent itself.
 
 Create one in a single command:
 
