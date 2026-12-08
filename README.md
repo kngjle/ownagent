@@ -9,7 +9,7 @@ own outright: replace its code without losing memory, move it whole to another c
 completely.
 
 ```bash
-npx ownagent create mybot
+npx ownagent create myagent
 # → Where should it run? (cf · gcp · server)
 # → prints the URL and the AUTH_TOKEN
 # Then open it: switch a provider on in the model sheet, paste its API key, pick a model.
@@ -55,7 +55,7 @@ database — not in this shell's environment and not in a deploy secret — so i
 **6. A minimal core, extended with Extensions and MCP.**
 An agent starts with no extensions installed, so no tool reaches the model until you add one. A
 **package extension** is code bundled into the deployment
-(`ownagent create mybot --ext ./my-ext.ts`, e.g. [`ownagent-slack`](https://github.com/kngjle/ownagent-slack)
+(`ownagent create myagent --ext ./my-ext.ts`, e.g. [`ownagent-slack`](https://github.com/kngjle/ownagent-slack)
 for Slack mentions and DMs), and `upgrade` and `move` carry the list. A **remote MCP server** is
 added at runtime from the same Extensions drawer by URL, with a Bearer token or header rows; its
 tools and its own `instructions` reach the model. Three built-ins (`coding-tools`, `tool-search`,
@@ -121,34 +121,34 @@ targets still answer — unless `--target` named that target, in which case the 
 
 ```bash
 # Cloudflare — starts on the free tier, no card required (Workers AI is on from the start)
-ownagent create mybot --target cf
+ownagent create myagent --target cf
 
-# GCP — Cloud Run plus this agent's own Firestore database, agent-mybot
-ownagent create mybot --target gcp --project my-project --region us-central1
+# GCP — Cloud Run plus this agent's own Firestore database, agent-myagent
+ownagent create myagent --target gcp --project my-project --region us-central1
 
 # Your server — this machine, or a remote host over SSH
-ownagent create mybot --target server
-ownagent create mybot --target server --host ubuntu@10.0.0.5 --port 9000
+ownagent create myagent --target server
+ownagent create myagent --target server --host ubuntu@10.0.0.5 --port 9000
 # Then open the URL and set a provider up in the model sheet (no key is asked here).
 
 # Move it, memory and all — the source target supplies the address and token
-ownagent move mybot --from cf --to gcp
+ownagent move myagent --from cf --to gcp
 #   fully interactive (asks the name, then the two targets): ownagent move
 #   the agent's files are not where its target expects them? point at them:
-#   ownagent move mybot --from server --to gcp --host ubuntu@10.0.0.5 --dir /srv/ownagent
+#   ownagent move myagent --from server --to gcp --host ubuntu@10.0.0.5 --dir /srv/ownagent
 
 # New code, same memory
-ownagent upgrade mybot --target cf
+ownagent upgrade myagent --target cf
 
 # Extensions: see what it bundles, add one, take one out (each re-bundles and redeploys)
-ownagent ext list mybot --target cf
+ownagent ext list myagent --target cf
 #   hello   on   ./hello-ext.mjs   tools: hello_tool
 #   wiki    on   https://mcp.example/mcp
 # Package extensions are code, so they are chosen at deploy time; the deployment
 # records them as PACKAGE_EXTENSIONS, and `upgrade` keeps that list unless told otherwise.
-ownagent create mybot --target cf --ext @scope/ext --ext ./my-ext.ts
-ownagent ext install mybot ./another-ext.ts
-ownagent ext remove mybot another-ext
+ownagent create myagent --target cf --ext @scope/ext --ext ./my-ext.ts
+ownagent ext install myagent ./another-ext.ts
+ownagent ext remove myagent another-ext
 
 # What is out there now — every target, or one of them
 ownagent list
@@ -156,7 +156,7 @@ ownagent list --target gcp --project my-project
 ownagent list --target server --host ubuntu@10.0.0.5 --dir /srv/ownagent
 
 # Gone, with its data (gcp: the agent-<name> database goes with the service)
-ownagent delete mybot --target gcp
+ownagent delete myagent --target gcp
 ```
 
 ### Options
@@ -335,7 +335,7 @@ both, each with a switch.
 | Kind | Where it comes from | What the UI does |
 |---|---|---|
 | **Built-in** | Ships with `ownagent`: `coding-tools` (`read` · `write` · `edit` · `bash`), `tool-search`, `codemode` | Switch it on or off. Off until you turn it on, and it cannot be removed. |
-| **Package** | A `pi-durable` `Extension` bundled into the deployment: `ownagent create mybot --target gcp --ext @scope/ext --ext ./my-ext.ts` (`upgrade` takes `--ext` too) | Switch it on or off. It cannot be added or deleted at runtime. |
+| **Package** | A `pi-durable` `Extension` bundled into the deployment: `ownagent create myagent --target gcp --ext @scope/ext --ext ./my-ext.ts` (`upgrade` takes `--ext` too) | Switch it on or off. It cannot be added or deleted at runtime. |
 | **MCP** | A remote HTTP MCP server | Add one (URL, optional name, auth as a Bearer token or header rows), switch, reconnect, delete. The server's own `instructions` from the handshake are added to the system prompt, so the model reads how that server wants its tools used. |
 
 The built-ins are code `ownagent` already carries, so nothing is installed for them; each switch
@@ -356,12 +356,12 @@ environment, or `agent.env` — and read back from there:
 
 | Command | What it does |
 |---|---|
-| `ownagent ext list mybot` | The built-in and package extensions (name, switch, tools, the `--ext` specifier each came from) and the MCP servers |
-| `ownagent ext install mybot ./my-ext.ts` | Adds to the recorded list, then re-bundles and redeploys through `upgrade` |
-| `ownagent ext remove mybot my-ext` | Takes one out by package, path or extension name, then redeploys |
-| `ownagent upgrade mybot` | Keeps the recorded list as it is |
-| `ownagent upgrade mybot --ext ./other.ts` | Replaces the list with what `--ext` names |
-| `ownagent upgrade mybot --no-ext` | Drops every package extension |
+| `ownagent ext list myagent` | The built-in and package extensions (name, switch, tools, the `--ext` specifier each came from) and the MCP servers |
+| `ownagent ext install myagent ./my-ext.ts` | Adds to the recorded list, then re-bundles and redeploys through `upgrade` |
+| `ownagent ext remove myagent my-ext` | Takes one out by package, path or extension name, then redeploys |
+| `ownagent upgrade myagent` | Keeps the recorded list as it is |
+| `ownagent upgrade myagent --ext ./other.ts` | Replaces the list with what `--ext` names |
+| `ownagent upgrade myagent --no-ext` | Drops every package extension |
 
 `ext` asks which target when `--target` is left out, like `create`, and `--dry-run` plans without
 deploying. `ownagent move` carries the list: the destination is built with the same extensions as
@@ -404,10 +404,10 @@ export default {
   an extension without `fetch` is 404; a switched-off one is 503, so its webhook stops with it.
 
 ```bash
-curl https://mybot.xxx.workers.dev/health
-curl -H "Authorization: Bearer $TOKEN" https://mybot.xxx.workers.dev/threads
-curl -H "Authorization: Bearer $TOKEN" https://mybot.xxx.workers.dev/threads/2
-curl -H "Authorization: Bearer $TOKEN" -X POST https://mybot.xxx.workers.dev/run \
+curl https://myagent.xxx.workers.dev/health
+curl -H "Authorization: Bearer $TOKEN" https://myagent.xxx.workers.dev/threads
+curl -H "Authorization: Bearer $TOKEN" https://myagent.xxx.workers.dev/threads/2
+curl -H "Authorization: Bearer $TOKEN" -X POST https://myagent.xxx.workers.dev/run \
   -H 'Content-Type: application/json' \
   -d '{"threadId":"t1","runId":"r1","messages":[{"role":"user","content":"Hello"}]}'
 ```
