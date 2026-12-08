@@ -41,9 +41,10 @@ and the standard **AG-UI** protocol (`POST /run`, SSE) in one bundle — 5.4 MB 
 for the Node server, dependencies and all (918 KB / 1.6 MB gzipped), under Cloudflare Workers'
 64 MiB script limit. With no RAG pipeline, no workflow engine or browser automation, the runtime is
 designed to stay lightweight. It targets a 128 MB Worker isolate and a 512 MiB Cloud Run instance.
-So an agent starts on the free serverless tiers for light use, while model usage through an external
-provider is billed by that provider on its own account; the same agent runs on a server of your own
-when you need more. Point any AG-UI client at it, or use the single-page web chat it serves at `/` —
+So an agent starts on the free serverless tiers for light use (on `gcp`, the agent's named Firestore
+database is billed by usage), while model usage through an external provider is billed by that
+provider on its own account; the same agent runs on a server of your own when you need more. Point
+any AG-UI client at it, or use the single-page web chat it serves at `/` —
 no build step, no CDN.
 
 **3. A minimal core, extended with Extensions and MCP.**
@@ -520,11 +521,12 @@ src/
   versions, so this package pins the `@earendil-works/*` packages to exact versions.
 - Costs are separate: the infrastructure targets the platforms' free tiers for light use within
   their limits (Workers AI, Cloud Run and Firestore monthly allowances), and the platform bills what
-  goes beyond them. Firestore's free quota applies to one database per project; additional per-agent
-  databases in the same GCP project are billed separately. Cloudflare Workers Free allows 10 ms of
-  CPU time per request; waiting on the model API is not CPU time, but a turn that needs more than
-  10 ms of computation is stopped. Model API usage through an external provider (Google, Anthropic,
-  OpenAI, OpenRouter) is billed by that provider, not by the platform.
+  goes beyond them. Firestore's free quota covers one database per project, normally the `(default)`
+  one; the named `agent-<name>` databases Cloud Run agents create do not qualify, so they are billed
+  by usage. Cloudflare Workers Free allows 10 ms of CPU time per request; waiting on the model API
+  is not CPU time, but a turn that needs more than 10 ms of computation is stopped. Model API usage
+  through an external provider (Google, Anthropic, OpenAI, OpenRouter) is billed by that provider,
+  not by the platform.
 - On `cf`, the agent's settings (including `AUTH_TOKEN`) are Worker **vars**, not secrets: that is
   what lets `upgrade` keep them and `move` read them. They are not public — a Worker's vars are only
   visible to your own Cloudflare account — but the dashboard shows the token in plain text, so treat
