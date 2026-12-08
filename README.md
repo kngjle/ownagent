@@ -15,40 +15,52 @@ npx ownagent create mybot
 # Then open it: switch a provider on in the model sheet, paste its API key, pick a model.
 ```
 
-## Why it is different
+## Features
 
 **1. Deploy anywhere in one command.**
-Most agent frameworks want either a resident daemon bound to one server or a heavy all-in-one
-platform. `npx ownagent create` instead writes a single prebuilt bundle into the runtime you pick:
-a Cloudflare Worker with a Durable Object, a Cloud Run service with its own Firestore database, or
-a Node + SQLite process on any machine you can SSH into. The target needs no build step and no
-`npm install`; it receives one prebuilt bundle and runs it.
+`npx ownagent create` writes one prebuilt bundle into the runtime you pick: a Cloudflare Worker with
+its own Durable Object, a Cloud Run service with its own Firestore database, or a Node + SQLite
+process on any machine you can SSH into. The target needs no build step and no `npm install` — it
+receives one prebuilt bundle and runs it.
 
-**2. Move freely across clouds (`move`).**
-There is no vendor lock-in because no target is special. The agent hands out its whole state through
-`GET /_export`, takes it back through `POST /_import`, and `ownagent move` chains those with a create
-and a health check — conversations, memory, documents, AG-UI threads, MCP servers and extension
-switches included. The destination is a new agent with a new `AUTH_TOKEN`, while the source keeps its
-own, so no token crosses platforms — only the state snapshot does. Cloudflare ↔ Cloud Run ↔ your
-server, in either direction.
+**2. Move it across clouds (`move`).**
+The agent hands out its whole state through `GET /_export`, takes it back through `POST /_import`,
+and `ownagent move` chains those with a create and a health check — conversations, memory,
+documents, AG-UI threads, MCP servers, extension switches and saved provider keys included. The
+destination is a new agent with a new `AUTH_TOKEN`, while the source keeps its own, so no token
+crosses platforms — only the state snapshot does. Cloudflare ↔ Cloud Run ↔ your server, in either
+direction.
 
-**3. Ultra-lightweight, AG-UI native.**
+**3. Lightweight enough for free tiers, AG-UI native.**
 No RAG pipeline, no workflow engine, no browser automation. What ships is [`pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable)
-memory and the standard **AG-UI** protocol (`POST /run`, SSE) in one bundle — 5.1 MB for the Worker,
-7.3 MB for the Node server, dependencies and all (918 KB / 1.6 MB gzipped). Point any AG-UI client at
-it, or use the single-page web chat it serves at `/` — no build step, no CDN.
+memory and the standard **AG-UI** protocol (`POST /run`, SSE) in one bundle — 5.4 MB for the Worker,
+7.7 MB for the Node server, dependencies and all (918 KB / 1.6 MB gzipped). That fits inside a
+Worker's 128 MB Durable Object and the smallest Cloud Run or Node instance, so an agent starts on
+the free serverless tiers without paying beyond their allowances, and the same agent answers on a
+paid provider's model or runs on a server of your own when you need more. Point any AG-UI client
+at it, or use the single-page web chat it serves at `/` — no build step, no CDN.
 
-**4. Upgrade code without touching memory (`upgrade`).**
+**4. Upgrade the code without touching memory (`upgrade`).**
 `ownagent upgrade` replaces the agent's code or container image and keeps the conversations, the
 stored memory, the `AUTH_TOKEN`, the extensions, the provider setup (switches, saved keys, chosen
 model) and the deployment settings (port, prompt) exactly where they are. New behavior, same agent.
 
 **5. Five providers, set up in the browser, kept with the agent.**
 Google, Anthropic, OpenAI, OpenRouter and (on Cloudflare) Workers AI. An agent is created bare: you
-add a provider in the web UI's model sheet, paste its API key, and pick a model from pi-ai's own
-catalog. The key is saved in the agent's database — not in this shell's environment and not in a
-deploy secret — so it moves with the agent (`move` carries it) and `ctx.run` from an extension or
-Slack uses the same default model and keys.
+add a provider in the web UI's model sheet, paste its API key, and pick a model — five curated models
+per provider from pi-ai's own catalog, or any model id you type. The key is saved in the agent's
+database — not in this shell's environment and not in a deploy secret — so it moves with the agent
+(`move` carries it) and `ctx.run` from an extension or Slack uses the same default model and keys.
+
+**6. A minimal core, extended with Extensions and MCP.**
+An agent starts with no extensions installed, so no tool reaches the model until you add one. A
+**package extension** is code bundled into the deployment
+(`ownagent create mybot --ext ./my-ext.ts`, e.g. [`ownagent-slack`](https://github.com/kngjle/ownagent-slack)
+for Slack mentions and DMs), and `upgrade` and `move` carry the list. A **remote MCP server** is
+added at runtime from the same Extensions drawer by URL, with a Bearer token or header rows; its
+tools and its own `instructions` reach the model. Three built-ins (`coding-tools`, `tool-search`,
+`codemode`) ship in the package, off until you switch them on — on a Worker only `tool-search` can
+run.
 
 ## Requirements
 
