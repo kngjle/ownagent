@@ -25,18 +25,25 @@ saved keys — as one JSON document that `GET /_export` hands out and `POST /_im
 through the same `Storage.commit()` path the agent always writes through. That is why a Durable
 Object's SQLite, a server's SQLite file and Cloud Run's Firestore all take it. `ownagent move`
 chains export, create and import, so the agent moves intact between Cloudflare, Cloud Run and your
-own server, in either direction. The destination is a new agent with its own `AUTH_TOKEN` while the
-source keeps its own — no token crosses platforms, only the state does.
+own server, in either direction. Because that document carries the saved provider keys and the MCP
+header values as they are, each call is the token-guarded one for the agent it reaches: `/_export`
+answers to the source's own `AUTH_TOKEN`, `/_import` to the destination's, each sent as
+`Authorization: Bearer`, over HTTPS on Cloudflare and Cloud Run (a `server` agent is called on the
+address it was created with, so a TLS proxy in front of it makes that leg HTTPS too). The
+destination is a new agent with its own `AUTH_TOKEN` while the source keeps its own — no token
+crosses platforms, only the state does.
 
 **2. Runs lightly anywhere — from free tiers up.**
 One small runtime: [`pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable) memory
 and the standard **AG-UI** protocol (`POST /run`, SSE) in one bundle — 5.4 MB for the Worker, 7.7 MB
-for the Node server, dependencies and all (918 KB / 1.6 MB gzipped). No RAG pipeline, no workflow
-engine, no browser automation. That fits inside a Worker's 128 MB Durable Object and the smallest
-Cloud Run or Node instance, so an agent starts on the free serverless tiers without paying beyond
-their allowances, and the same agent answers on a paid provider's model or runs on a server of your
-own when you need more. Point any AG-UI client at it, or use the single-page web chat it serves at
-`/` — no build step, no CDN.
+for the Node server, dependencies and all (918 KB / 1.6 MB gzipped), far under a Worker's 64 MiB
+script limit. That is the bundle on disk; the memory the process needs is a separate matter, and it
+is small too. With no RAG pipeline, no workflow engine and no browser automation, it runs inside the
+128 MB a Worker isolate is given (its Durable Object shares that limit) and inside the 512 MiB
+Cloud Run instance `create` deploys. So an agent starts on the free serverless tiers without paying
+beyond their allowances, and the same agent answers on a paid provider's model or runs on a server
+of your own when you need more. Point any AG-UI client at it, or use the single-page web chat it
+serves at `/` — no build step, no CDN.
 
 **3. A minimal core, extended with Extensions and MCP.**
 An agent starts with no extensions installed, so no tool reaches the model until you add one. A
