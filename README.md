@@ -1,54 +1,79 @@
 # OwnAgent
 
-**An AI agent that runs on your cloud or your own server — and stays yours.**
+**A lightweight, extensible, portable AI agent that stays yours.**
 
-`ownagent` is a CLI plus a small agent runtime. One command puts an agent in a place you choose,
-from free serverless (Cloudflare Workers, Cloud Run) to a plain Node process on your machine.
-It speaks AG-UI, keeps conversations in your own storage, and treats the agent as something you
-own outright: replace its code without losing memory, move it whole to another cloud, delete it
-completely.
+The agent's state — conversations, memory, documents, AG-UI threads, provider keys, MCP servers
+and extension settings — lives in one portable format. Run the same agent on Cloudflare Workers, on
+Cloud Run, or as a plain Node process, and move it between them without lock-in. A CLI creates,
+moves, and upgrades it; the rest is the agent itself.
+
+Create one in a single command:
 
 ```bash
-npx ownagent create mybot
+npx ownagent create myagent
 # → Where should it run? (cf · gcp · server)
 # → prints the URL and the AUTH_TOKEN
 # Then open it: switch a provider on in the model sheet, paste its API key, pick a model.
 ```
 
-## Why it is different
+## Features
 
-**1. Deploy anywhere in one command.**
-Most agent frameworks want either a resident daemon bound to one server or a heavy all-in-one
-platform. `npx ownagent create` instead writes a single prebuilt bundle into the runtime you pick:
-a Cloudflare Worker with a Durable Object, a Cloud Run service with its own Firestore database, or
-a Node + SQLite process on any machine you can SSH into. The target needs no build step and no
-`npm install`; it receives one prebuilt bundle and runs it.
+**1. Portable state, no lock-in.**
+The agent keeps its state — conversations, memory and documents, AG-UI threads and their titles,
+remote MCP servers, extension switches, and the provider setup with its saved keys — as one JSON
+document that `GET /_export` hands out and `POST /_import` writes back through the same
+`Storage.commit()` path the agent always writes through. That is why a Durable Object's SQLite, a
+server's SQLite file and Cloud Run's Firestore all take it. `ownagent move` chains export, create
+and import, so the agent's state moves between Cloudflare, Cloud Run and your own server, in either
+direction. Because that document carries the saved provider keys and the MCP header values as they
+are, each call is the token-guarded one for the agent it reaches: `/_export` answers to the source's
+own `AUTH_TOKEN`, `/_import` to the destination's, each sent as `Authorization: Bearer`, over HTTPS
+on Cloudflare and Cloud Run (a `server` agent is called on the address it was created with, so put a
+TLS proxy in front of it to make that leg HTTPS — without TLS, credentials travel unencrypted over
+plain HTTP). The source and destination keep their own
+`AUTH_TOKEN`s; neither is included in the snapshot. Provider API keys and MCP credentials are part
+of the state and move with it. Package extension code is the one part of the agent the snapshot
+does not carry: the list is recorded with the deployment, and `move` re-bundles it at the
+destination, while the extension switches and their settings travel inside the snapshot.
 
-**2. Move freely across clouds (`move`).**
-There is no vendor lock-in because no target is special. The agent hands out its whole state through
-`GET /_export`, takes it back through `POST /_import`, and `ownagent move` chains those with a create
-and a health check — conversations, memory, documents, AG-UI threads, MCP servers and extension
-switches included. The destination is a new agent with a new `AUTH_TOKEN`, while the source keeps its
-own, so no token crosses platforms — only the state snapshot does. Cloudflare ↔ Cloud Run ↔ your
-server, in either direction.
+**2. Runs lightly anywhere — from free tiers up.**
+One small runtime: [`pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable) memory
+and the standard **AG-UI** protocol (`POST /run`, SSE) in one bundle — 5.4 MB for the Worker, 7.7 MB
+for the Node server, dependencies and all (918 KB / 1.6 MB gzipped), under Cloudflare Workers'
+64 MiB script limit. With no RAG pipeline, no workflow engine or browser automation, the runtime is
+designed to stay lightweight. It targets a 128 MB Worker isolate and a 512 MiB Cloud Run instance.
+So an agent starts on the free serverless tiers for light use (on `gcp`, the agent's named Firestore
+database is billed by usage), while model usage through an external provider is billed by that
+provider on its own account; the same agent runs on a server of your own when you need more. Point
+any AG-UI client at it, or use the single-page web chat it serves at `/` —
+no build step, no CDN.
 
-**3. Ultra-lightweight, AG-UI native.**
-No RAG pipeline, no workflow engine, no browser automation. What ships is [`pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable)
-memory and the standard **AG-UI** protocol (`POST /run`, SSE) in one bundle — 5.1 MB for the Worker,
-7.3 MB for the Node server, dependencies and all (918 KB / 1.6 MB gzipped). Point any AG-UI client at
-it, or use the single-page web chat it serves at `/` — no build step, no CDN.
+**3. A minimal core, extended with Extensions and MCP.**
+An agent starts with no extensions installed, so no tool reaches the model until you add one. A
+**package extension** is code bundled into the deployment
+(`ownagent create myagent --ext ./my-ext.ts`, e.g. [`ownagent-slack`](https://github.com/kngjle/ownagent-slack)
+for Slack mentions and DMs), and `upgrade` and `move` carry the list. A **remote MCP server** is
+added at runtime from the same Extensions drawer by URL, with a Bearer token or header rows; its
+tools and its own `instructions` reach the model. Three built-ins (`coding-tools`, `tool-search`,
+`codemode`) ship in the package, off until you switch them on — on a Worker only `tool-search` can
+run.
 
-**4. Upgrade code without touching memory (`upgrade`).**
+**4. Model and provider choice kept with the agent.**
+Five providers: Google, Anthropic, OpenAI, OpenRouter and (on Cloudflare) Workers AI. An agent is
+created bare: you add a provider in the web UI's model sheet, paste its API key, and pick a model —
+five curated models per provider from pi-ai's own catalog, or any model id you type. The key is
+saved in the agent's database — not in this shell's environment and not in a deploy secret — so it
+travels with the agent (`move` carries it) and `ctx.run` from an extension or Slack uses the same
+default model and keys.
+
+**5. Code upgrades without losing state, one command per lifecycle step.**
 `ownagent upgrade` replaces the agent's code or container image and keeps the conversations, the
 stored memory, the `AUTH_TOKEN`, the extensions, the provider setup (switches, saved keys, chosen
-model) and the deployment settings (port, prompt) exactly where they are. New behavior, same agent.
-
-**5. Five providers, set up in the browser, kept with the agent.**
-Google, Anthropic, OpenAI, OpenRouter and (on Cloudflare) Workers AI. An agent is created bare: you
-add a provider in the web UI's model sheet, paste its API key, and pick a model from pi-ai's own
-catalog. The key is saved in the agent's database — not in this shell's environment and not in a
-deploy secret — so it moves with the agent (`move` carries it) and `ctx.run` from an extension or
-Slack uses the same default model and keys.
+model) and the deployment settings (port, prompt) exactly where they are — new behavior, same agent.
+`ownagent create` puts the agent in the target you pick: a Cloudflare Worker with its own Durable
+Object, a Cloud Run service with its own Firestore database, or a Node + SQLite process on any
+machine you can SSH into, with no build step and no `npm install` on the target. `ownagent delete`
+removes the agent together with its data, in one confirmation.
 
 ## Requirements
 
@@ -109,34 +134,34 @@ targets still answer — unless `--target` named that target, in which case the 
 
 ```bash
 # Cloudflare — starts on the free tier, no card required (Workers AI is on from the start)
-ownagent create mybot --target cf
+ownagent create myagent --target cf
 
-# GCP — Cloud Run plus this agent's own Firestore database, agent-mybot
-ownagent create mybot --target gcp --project my-project --region us-central1
+# GCP — Cloud Run plus this agent's own Firestore database, agent-myagent
+ownagent create myagent --target gcp --project my-project --region us-central1
 
 # Your server — this machine, or a remote host over SSH
-ownagent create mybot --target server
-ownagent create mybot --target server --host ubuntu@10.0.0.5 --port 9000
+ownagent create myagent --target server
+ownagent create myagent --target server --host ubuntu@10.0.0.5 --port 9000
 # Then open the URL and set a provider up in the model sheet (no key is asked here).
 
 # Move it, memory and all — the source target supplies the address and token
-ownagent move mybot --from cf --to gcp
+ownagent move myagent --from cf --to gcp
 #   fully interactive (asks the name, then the two targets): ownagent move
 #   the agent's files are not where its target expects them? point at them:
-#   ownagent move mybot --from server --to gcp --host ubuntu@10.0.0.5 --dir /srv/ownagent
+#   ownagent move myagent --from server --to gcp --host ubuntu@10.0.0.5 --dir /srv/ownagent
 
 # New code, same memory
-ownagent upgrade mybot --target cf
+ownagent upgrade myagent --target cf
 
 # Extensions: see what it bundles, add one, take one out (each re-bundles and redeploys)
-ownagent ext list mybot --target cf
+ownagent ext list myagent --target cf
 #   hello   on   ./hello-ext.mjs   tools: hello_tool
 #   wiki    on   https://mcp.example/mcp
 # Package extensions are code, so they are chosen at deploy time; the deployment
 # records them as PACKAGE_EXTENSIONS, and `upgrade` keeps that list unless told otherwise.
-ownagent create mybot --target cf --ext @scope/ext --ext ./my-ext.ts
-ownagent ext install mybot ./another-ext.ts
-ownagent ext remove mybot another-ext
+ownagent create myagent --target cf --ext @scope/ext --ext ./my-ext.ts
+ownagent ext install myagent ./another-ext.ts
+ownagent ext remove myagent another-ext
 
 # What is out there now — every target, or one of them
 ownagent list
@@ -144,7 +169,7 @@ ownagent list --target gcp --project my-project
 ownagent list --target server --host ubuntu@10.0.0.5 --dir /srv/ownagent
 
 # Gone, with its data (gcp: the agent-<name> database goes with the service)
-ownagent delete mybot --target gcp
+ownagent delete myagent --target gcp
 ```
 
 ### Options
@@ -323,7 +348,7 @@ both, each with a switch.
 | Kind | Where it comes from | What the UI does |
 |---|---|---|
 | **Built-in** | Ships with `ownagent`: `coding-tools` (`read` · `write` · `edit` · `bash`), `tool-search`, `codemode` | Switch it on or off. Off until you turn it on, and it cannot be removed. |
-| **Package** | A `pi-durable` `Extension` bundled into the deployment: `ownagent create mybot --target gcp --ext @scope/ext --ext ./my-ext.ts` (`upgrade` takes `--ext` too) | Switch it on or off. It cannot be added or deleted at runtime. |
+| **Package** | A `pi-durable` `Extension` bundled into the deployment: `ownagent create myagent --target gcp --ext @scope/ext --ext ./my-ext.ts` (`upgrade` takes `--ext` too) | Switch it on or off. It cannot be added or deleted at runtime. |
 | **MCP** | A remote HTTP MCP server | Add one (URL, optional name, auth as a Bearer token or header rows), switch, reconnect, delete. The server's own `instructions` from the handshake are added to the system prompt, so the model reads how that server wants its tools used. |
 
 The built-ins are code `ownagent` already carries, so nothing is installed for them; each switch
@@ -344,12 +369,12 @@ environment, or `agent.env` — and read back from there:
 
 | Command | What it does |
 |---|---|
-| `ownagent ext list mybot` | The built-in and package extensions (name, switch, tools, the `--ext` specifier each came from) and the MCP servers |
-| `ownagent ext install mybot ./my-ext.ts` | Adds to the recorded list, then re-bundles and redeploys through `upgrade` |
-| `ownagent ext remove mybot my-ext` | Takes one out by package, path or extension name, then redeploys |
-| `ownagent upgrade mybot` | Keeps the recorded list as it is |
-| `ownagent upgrade mybot --ext ./other.ts` | Replaces the list with what `--ext` names |
-| `ownagent upgrade mybot --no-ext` | Drops every package extension |
+| `ownagent ext list myagent` | The built-in and package extensions (name, switch, tools, the `--ext` specifier each came from) and the MCP servers |
+| `ownagent ext install myagent ./my-ext.ts` | Adds to the recorded list, then re-bundles and redeploys through `upgrade` |
+| `ownagent ext remove myagent my-ext` | Takes one out by package, path or extension name, then redeploys |
+| `ownagent upgrade myagent` | Keeps the recorded list as it is |
+| `ownagent upgrade myagent --ext ./other.ts` | Replaces the list with what `--ext` names |
+| `ownagent upgrade myagent --no-ext` | Drops every package extension |
 
 `ext` asks which target when `--target` is left out, like `create`, and `--dry-run` plans without
 deploying. `ownagent move` carries the list: the destination is built with the same extensions as
@@ -392,10 +417,10 @@ export default {
   an extension without `fetch` is 404; a switched-off one is 503, so its webhook stops with it.
 
 ```bash
-curl https://mybot.xxx.workers.dev/health
-curl -H "Authorization: Bearer $TOKEN" https://mybot.xxx.workers.dev/threads
-curl -H "Authorization: Bearer $TOKEN" https://mybot.xxx.workers.dev/threads/2
-curl -H "Authorization: Bearer $TOKEN" -X POST https://mybot.xxx.workers.dev/run \
+curl https://myagent.xxx.workers.dev/health
+curl -H "Authorization: Bearer $TOKEN" https://myagent.xxx.workers.dev/threads
+curl -H "Authorization: Bearer $TOKEN" https://myagent.xxx.workers.dev/threads/2
+curl -H "Authorization: Bearer $TOKEN" -X POST https://myagent.xxx.workers.dev/run \
   -H 'Content-Type: application/json' \
   -d '{"threadId":"t1","runId":"r1","messages":[{"role":"user","content":"Hello"}]}'
 ```
@@ -495,8 +520,14 @@ src/
 
 - `pi-durable` is experimental. Its storage format is not guaranteed compatible across minor
   versions, so this package pins the `@earendil-works/*` packages to exact versions.
-- Costs are zero within the free tiers (Workers AI, Cloud Run and Firestore monthly allowances) and
-  billed only for what goes beyond them.
+- Costs are separate: the infrastructure targets the platforms' free tiers for light use within
+  their limits (Workers AI, Cloud Run and Firestore monthly allowances), and the platform bills what
+  goes beyond them. Firestore's free quota covers one database per project, normally the `(default)`
+  one; the named `agent-<name>` databases Cloud Run agents create do not qualify, so they are billed
+  by usage. Cloudflare Workers Free allows 10 ms of CPU time per request; waiting on the model API
+  is not CPU time, but a turn that needs more than 10 ms of computation is stopped. Model API usage
+  through an external provider (Google, Anthropic, OpenAI, OpenRouter) is billed by that provider,
+  not by the platform.
 - On `cf`, the agent's settings (including `AUTH_TOKEN`) are Worker **vars**, not secrets: that is
   what lets `upgrade` keep them and `move` read them. They are not public — a Worker's vars are only
   visible to your own Cloudflare account — but the dashboard shows the token in plain text, so treat
