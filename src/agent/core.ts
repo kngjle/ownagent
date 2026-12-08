@@ -211,9 +211,9 @@ const REASONING_LEVEL: ModelThinkingLevel = "low";
 const CONVERSATION_LIMIT = 10;
 /** How much of a conversation's first prompt its saved title keeps. */
 const TITLE_LIMIT = 120;
-/** Entries `GET /threads/:id` returns when the request names no limit. */
+/** Messages `GET /threads/:id` returns when the request names no limit. */
 const HISTORY_LIMIT = 50;
-/** The most entries one history read returns, whatever `?limit=` asks for. */
+/** The most messages one history read returns, whatever `?limit=` asks for. */
 const HISTORY_MAX = 500;
 /**
  * How long a `GET /threads/:id` subscription may sit quiet before a comment line
@@ -442,16 +442,20 @@ export class Agent {
 	 * touching it. `id` is a conversation id from `GET /threads` or a thread id a run
 	 * was made on; anything else is not found. A missing conversation is never
 	 * created here, so a read leaves no trace.
+	 *
+	 * The transcript is the conversation only — the user's messages and the
+	 * assistant's answers in words (`agUiMessages`) — and `count` limits those, so a
+	 * turn that made many tool calls cannot fill the window a client reopens with.
 	 */
 	async threadHistory(id: string, limit?: number): Promise<ThreadHistory | undefined> {
 		const conversation = await this.existingConversation(id);
 		if (conversation === undefined) return undefined;
 
 		const count = limit === undefined ? HISTORY_LIMIT : Math.min(Math.max(1, Math.trunc(limit)), HISTORY_MAX);
-		const history = await conversation.messages();
+		const history = agUiMessages(await conversation.messages());
 		return {
 			id,
-			messages: agUiMessages(history.slice(-count)),
+			messages: history.slice(-count),
 			state: await this.options.threads.state(id)
 		};
 	}
