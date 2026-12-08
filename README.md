@@ -29,11 +29,11 @@ direction. Because that document carries the saved provider keys and the MCP hea
 are, each call is the token-guarded one for the agent it reaches: `/_export` answers to the source's
 own `AUTH_TOKEN`, `/_import` to the destination's, each sent as `Authorization: Bearer`, over HTTPS
 on Cloudflare and Cloud Run (a `server` agent is called on the address it was created with, so a TLS
-proxy in front of it makes that leg HTTPS too). The destination is a new agent with its own
-`AUTH_TOKEN` while the source keeps its own — no token crosses platforms, only the state does.
-Package extension code is the one part of the agent the snapshot does not carry: the list is recorded
-with the deployment, and `move` re-bundles it at the destination, while the extension switches and
-their settings travel inside the snapshot.
+proxy in front of it makes that leg HTTPS too). The source and destination keep their own
+`AUTH_TOKEN`s; neither is included in the snapshot. Provider API keys and MCP credentials are part
+of the state and move with it. Package extension code is the one part of the agent the snapshot
+does not carry: the list is recorded with the deployment, and `move` re-bundles it at the
+destination, while the extension switches and their settings travel inside the snapshot.
 
 **2. Runs lightly anywhere — from free tiers up.**
 One small runtime: [`pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable) memory
@@ -518,10 +518,13 @@ src/
 
 - `pi-durable` is experimental. Its storage format is not guaranteed compatible across minor
   versions, so this package pins the `@earendil-works/*` packages to exact versions.
-- Costs are separate: the infrastructure stays within the platforms' free-tier allowances for light
-  use (Workers AI, Cloud Run and Firestore monthly allowances), and the platform bills what goes
-  beyond them. Model API usage through an external provider (Google, Anthropic, OpenAI, OpenRouter)
-  is billed by that provider, not by the platform.
+- Costs are separate: the infrastructure targets the platforms' free tiers for light use within
+  their limits (Workers AI, Cloud Run and Firestore monthly allowances), and the platform bills what
+  goes beyond them. Firestore's free quota applies to one database per project; additional per-agent
+  databases in the same GCP project are billed separately. Cloudflare Workers Free allows 10 ms of
+  CPU time per request; waiting on the model API is not CPU time, but a turn that needs more than
+  10 ms of computation is stopped. Model API usage through an external provider (Google, Anthropic,
+  OpenAI, OpenRouter) is billed by that provider, not by the platform.
 - On `cf`, the agent's settings (including `AUTH_TOKEN`) are Worker **vars**, not secrets: that is
   what lets `upgrade` keep them and `move` read them. They are not public — a Worker's vars are only
   visible to your own Cloudflare account — but the dashboard shows the token in plain text, so treat
