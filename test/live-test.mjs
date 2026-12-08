@@ -8,6 +8,10 @@
 //  - `Agent.subscribe`: MESSAGES_SNAPSHOT·STATE_SNAPSHOT 뒤에 실행 중인 턴을
 //    재생하고, 그 뒤의 이벤트를 이어서 준다. 중간에 끊었다가 다시 붙어도 텍스트가
 //    겹치거나 빠지지 않는다. 없는 스레드는 404 가 아니라 빈 스냅샷으로 열린다.
+//  - 답 없이 끝난 턴의 이유(`pi.live.runFailure`)는 그 턴이 남긴 것이 없으므로
+//    STATE_SNAPSHOT 의 `runFailure: { reason, detail? }` 로 온다: 대화를 열 때와,
+//    실패로 끝나는 턴의 RUN_ERROR 앞. 없으면 키 자체를 싣지 않고, 사용자가 멈춘
+//    턴(aborted)은 실패가 아니며, 스레드의 state 문서에는 남지 않는다.
 //  - 한 스레드의 두 번째 실행: 실행 중에 들어온 steer/followUp 은 watch 를 더 열지
 //    않고, 앞 턴이 끝난 뒤에 한 번씩만 이벤트를 낸다. 그 턴이 take 한 steer 는
 //    실행을 새로 시작하지 않고 로그를 비운다.
@@ -123,6 +127,10 @@ function slowDeployment() {
 	const submitted = [];
 	/** Every title the run saved, in order: `rememberTitle` writes one per turn. */
 	const titles = [];
+	/** Every state document the agent saved, in order. */
+	const saved = [];
+	/** What `pi.live.runFailure` holds: why the newest run ended without an answer. */
+	let failure;
 	let listener;
 	let finished;
 	const done = new Promise((resolve) => {
@@ -161,8 +169,10 @@ function slowDeployment() {
 			return { operationId: options?.operationId ?? "op" };
 		},
 		async wait() {
-			const text = await done;
-			return { status: "done", text };
+			return done;
+		},
+		async runFailure() {
+			return failure;
 		}
 	};
 
@@ -173,7 +183,9 @@ function slowDeployment() {
 			link: async () => undefined,
 			list: async () => ["thr-live"],
 			state: async () => ({ count: 1 }),
-			saveState: async () => undefined,
+			saveState: async (threadId, state) => {
+				saved.push({ threadId, state });
+			},
 			titles: async () => new Map(),
 			saveTitle: async (threadId, title) => {
 				titles.push({ threadId, title });
@@ -189,11 +201,22 @@ function slowDeployment() {
 		agent,
 		submitted,
 		titles,
+		saved,
 		partials: () => partialSent.length,
+		/** What pi would hold in `pi.live.runFailure` for the newest run. */
+		setFailure(reason, detail) {
+			failure = reason === undefined ? undefined : detail === undefined ? { reason } : { reason, detail };
+		},
 		/** End the turn: the final answer is in the transcript and the wait resolves. */
 		async finish(text) {
 			entries.push(entry(entries.length + 1, "assistant", text));
-			finished(text);
+			finished({ status: "done", text });
+			await tick();
+		},
+		/** End the turn without an answer, as pi does when the model fails. */
+		async fail(reason, detail) {
+			failure = detail === undefined ? { reason } : { reason, detail };
+			finished({ status: "unanswered", reason });
 			await tick();
 		}
 	};
@@ -319,6 +342,109 @@ function frames(response) {
 		after.types().join(",")
 	);
 	await after.cancel();
+}
+
+// ── pi.live.runFailure: 실패한 턴의 이유 ──────────────────────────────
+//  답이 없이 끝난 턴은 기록에 아무것도 남기지 않으므로, 그 이유는 pi 의
+//  `pi.live.runFailure` 에서 읽어 STATE_SNAPSHOT 에 `runFailure` 로 싣는다.
+{
+	// A conversation whose newest run failed: opening it says why.
+	const deployment = slowDeployment();
+	deployment.setFailure("model_error", "429 Too Many Requests");
+	const opened = frames(await deployment.agent.subscribe("thr-live", new AbortController().signal));
+	await opened.until((events) => events.length >= 2);
+	const snapshot = opened.events[1];
+	check(
+		"실패한 대화를 열면 STATE_SNAPSHOT 이 그 이유를 runFailure 로 싣는다",
+		snapshot.type === "STATE_SNAPSHOT" &&
+			snapshot.snapshot.runFailure?.reason === "model_error" &&
+			snapshot.snapshot.runFailure.detail === "429 Too Many Requests",
+		JSON.stringify(snapshot)
+	);
+	check("그 이유는 스레드의 state 와 함께 온다", snapshot.snapshot.count === 1, JSON.stringify(snapshot.snapshot));
+	await opened.cancel();
+
+	const history = await deployment.agent.threadHistory("thr-live");
+	check("GET /threads/:id 도 같은 이유를 따로 준다", history?.runFailure?.reason === "model_error", JSON.stringify(history?.runFailure));
+	check("그 이유는 스레드의 state 문서에 섞이지 않는다", history?.state?.runFailure === undefined, JSON.stringify(history?.state));
+}
+{
+	// No failure: the snapshot carries no key at all, rather than a null.
+	const deployment = slowDeployment();
+	const opened = frames(await deployment.agent.subscribe("thr-live", new AbortController().signal));
+	await opened.until((events) => events.length >= 2);
+	check("실패가 없으면 runFailure 키 자체가 없다", !("runFailure" in opened.events[1].snapshot), JSON.stringify(opened.events[1].snapshot));
+	await opened.cancel();
+}
+{
+	// pi's detail is optional, and one reason is not a failure here at all.
+	const deployment = slowDeployment();
+	deployment.setFailure("no_model");
+	const first = frames(await deployment.agent.subscribe("thr-live", new AbortController().signal));
+	await first.until((events) => events.length >= 2);
+	check(
+		"pi 가 detail 을 남기지 않았으면 이유만 싣는다",
+		JSON.stringify(first.events[1].snapshot.runFailure) === JSON.stringify({ reason: "no_model" }),
+		JSON.stringify(first.events[1].snapshot.runFailure)
+	);
+	await first.cancel();
+
+	deployment.setFailure("aborted");
+	const second = frames(await deployment.agent.subscribe("thr-live", new AbortController().signal));
+	await second.until((events) => events.length >= 2);
+	check("사용자가 멈춘 턴은 실패로 싣지 않는다", !("runFailure" in second.events[1].snapshot), JSON.stringify(second.events[1].snapshot));
+	await second.cancel();
+}
+{
+	// A turn that fails while a client follows it: the reason is a state
+	// snapshot, sent before the run's own error, and never kept with the state.
+	const deployment = slowDeployment();
+	const background = [];
+	deployment.agent.acceptedRun(
+		{
+			threadId: "thr-live",
+			runId: "run-fail",
+			prompt: "시작",
+			userText: "시작",
+			state: { count: 3, runFailure: { reason: "model_error", detail: "지난 실행의 이유" } }
+		},
+		(work) => background.push(work)
+	);
+	await tick();
+	const watching = frames(await deployment.agent.subscribe("thr-live", new AbortController().signal));
+	await watching.until(
+		(events) => events.some((event) => event.type === "RUN_STARTED") && events.filter((event) => event.type === "STATE_SNAPSHOT").length >= 2
+	);
+	const opening = watching.events.filter((event) => event.type === "STATE_SNAPSHOT").at(-1);
+	check(
+		"실행이 시작할 때의 스냅샷에는 지난 실패가 없다",
+		opening !== undefined && !("runFailure" in opening.snapshot) && opening.snapshot.count === 3,
+		JSON.stringify(watching.events.filter((event) => event.type.startsWith("STATE")))
+	);
+
+	await deployment.fail("model_error", "429 Too Many Requests");
+	await watching.until((events) => events.some((event) => event.type === "RUN_ERROR"));
+	const errorAt = watching.events.findIndex((event) => event.type === "RUN_ERROR");
+	const failed = watching.events.filter((event) => event.type === "STATE_SNAPSHOT").at(-1);
+	check(
+		"실패한 턴은 RUN_ERROR 전에 runFailure 스냅샷을 낸다",
+		failed?.snapshot?.runFailure?.reason === "model_error" &&
+			failed.snapshot.runFailure.detail === "429 Too Many Requests" &&
+			watching.events.indexOf(failed) < errorAt,
+		watching.types().join(",")
+	);
+	check(
+		"그 RUN_ERROR 는 pi 가 남긴 설명을 그대로 쓴다",
+		watching.events[errorAt]?.message === "429 Too Many Requests" && watching.events[errorAt]?.code === "model_error",
+		JSON.stringify(watching.events[errorAt])
+	);
+	await watching.cancel();
+	await Promise.allSettled(background);
+	check(
+		"저장하는 state 에는 runFailure 가 남지 않는다",
+		deployment.saved.length > 0 && deployment.saved.every((row) => !("runFailure" in row.state)),
+		JSON.stringify(deployment.saved)
+	);
 }
 
 // ── A dropped subscription and a reconnect ─────────────────────────────

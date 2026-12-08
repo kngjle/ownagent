@@ -47,7 +47,8 @@ import {
 	SUBSCRIBE_HEADERS,
 	type AcceptedRun,
 	type ThreadHistory,
-	type ThreadInfo
+	type ThreadInfo,
+	type ThreadRunFailure
 } from "./routes.ts";
 
 /** The agent choices a conversation holds, as pi's `pi.agent` stores them. */
@@ -119,6 +120,12 @@ export interface AgentConversation {
 	 * idle has nothing to mark, so this writes nothing and resolves at once.
 	 */
 	abort(): Promise<void>;
+	/**
+	 * Why the newest run ended without an answer, as pi's `pi.live.runFailure`
+	 * records it; `undefined` when it answered, or when the runtime keeps no
+	 * `pi.live` to read it from.
+	 */
+	runFailure?(): Promise<ThreadRunFailure | undefined>;
 }
 
 /** A conversation as the conversation list shows it. */
@@ -446,18 +453,49 @@ export class Agent {
 	 * The transcript is the conversation only — the user's messages and the
 	 * assistant's answers in words (`agUiMessages`) — and `count` limits those, so a
 	 * turn that made many tool calls cannot fill the window a client reopens with.
+	 *
+	 * A run that ended without an answer leaves its reason in `pi.live`, which is
+	 * read alongside: it is the one thing about that turn the transcript does not
+	 * hold, since nothing was written in its name.
 	 */
 	async threadHistory(id: string, limit?: number): Promise<ThreadHistory | undefined> {
 		const conversation = await this.existingConversation(id);
 		if (conversation === undefined) return undefined;
 
 		const count = limit === undefined ? HISTORY_LIMIT : Math.min(Math.max(1, Math.trunc(limit)), HISTORY_MAX);
-		const history = agUiMessages(await conversation.messages());
+		const [messages, state, runFailure] = await Promise.all([
+			conversation.messages(),
+			this.options.threads.state(id),
+			this.runFailureOf(conversation)
+		]);
 		return {
 			id,
-			messages: history.slice(-count),
-			state: await this.options.threads.state(id)
+			messages: agUiMessages(messages).slice(-count),
+			state: storedState(state),
+			...(runFailure === undefined ? {} : { runFailure })
 		};
+	}
+
+	/**
+	 * Why the newest run of `conversation` ended without an answer, as pi records
+	 * it in `pi.live`; `undefined` when it answered or the runtime has no live
+	 * state to read.
+	 *
+	 * A run the user stopped is left out: the agent ends one as an answer and
+	 * keeps the text it wrote (`isStopped`), so reporting it here would put a
+	 * failure on screen for the one ending the user asked for.
+	 */
+	private async runFailureOf(conversation: AgentConversation): Promise<ThreadRunFailure | undefined> {
+		let failure: ThreadRunFailure | undefined;
+		try {
+			failure = await conversation.runFailure?.();
+		} catch {
+			// A live read that fails leaves the snapshot without it; the turn's own
+			// events are what a client follows anyway.
+			return undefined;
+		}
+		if (failure === undefined || failure.reason === "aborted") return undefined;
+		return failure.detail === undefined ? { reason: failure.reason } : { reason: failure.reason, detail: failure.detail };
 	}
 
 	/**
@@ -631,7 +669,7 @@ export class Agent {
 		try {
 			await stream.start(run);
 			const state = await this.options.threads.state(run.threadId);
-			merged = run.state === undefined ? state : { ...state, ...run.state };
+			merged = storedState(run.state === undefined ? state : { ...state, ...run.state });
 			await stream.snapshot(merged);
 			// The transcript already holds every earlier turn's tool results. Mark
 			// them before the watch is attached, so neither the watch's first window
@@ -706,9 +744,16 @@ export class Agent {
 			return;
 		}
 
+		// The turn is about to end without an answer, and nothing was written in its
+		// name: its reason rides in the thread's state instead, so a client reads it
+		// with the conversation rather than as a message no one sent. It stays there
+		// until a later run starts, as pi keeps it in `pi.live`.
+		const failure = await this.runFailureOf(turn.conversation);
+		if (failure !== undefined) await stream.snapshot({ ...next, runFailure: failure });
+
 		await stream.finish({
 			type: "RUN_ERROR",
-			message: failureDetail(entries) ?? settled.reason ?? "run_failed",
+			message: failure?.detail ?? failureDetail(entries) ?? settled.reason ?? "run_failed",
 			code: settled.reason ?? "run_failed"
 		});
 	}
@@ -762,7 +807,13 @@ export class Agent {
 			signal.addEventListener("abort", () => void finish(), { once: true });
 			try {
 				await send({ type: "MESSAGES_SNAPSHOT", messages: history?.messages ?? [] });
-				await send({ type: "STATE_SNAPSHOT", snapshot: history?.state ?? {} });
+				// The thread's state as a client opens it: its own document, plus pi's
+				// reason for a last run that ended without an answer (`runFailure`), so a
+				// conversation that failed keeps saying why after the turn's events are
+				// gone. A later run removes it, as pi removes it from `pi.live`.
+				const snapshot: Record<string, unknown> = { ...(history?.state ?? {}) };
+				if (history?.runFailure !== undefined) snapshot.runFailure = history.runFailure;
+				await send({ type: "STATE_SNAPSHOT", snapshot });
 				for (const event of subscription.replay) await send(event);
 				for (;;) {
 					const next = await subscription.next(HEARTBEAT_MS);
@@ -810,7 +861,7 @@ export class Agent {
 				...(input.whenBusy === undefined ? {} : { whenBusy: input.whenBusy }),
 				beforeSubmit: async ({ conversation }) => {
 					const state = await this.options.threads.state(input.threadId);
-					merged = input.state === undefined ? state : { ...state, ...input.state };
+					merged = storedState(input.state === undefined ? state : { ...state, ...input.state });
 					await stream.snapshot(merged);
 
 					// The transcript already holds every earlier turn's tool results. Mark
@@ -1000,6 +1051,20 @@ export class Agent {
  */
 function isStopped(settled: ConversationSettled): boolean {
 	return settled.status === "unanswered" && settled.reason === "aborted";
+}
+
+/**
+ * The thread's state document as the agent keeps it, without `runFailure`:
+ * that key is the agent's own, read from `pi.live` into the snapshot a client
+ * is sent, and never stored. A client echoes the state it was given, so a
+ * failure it read would otherwise be written back and outlive the run that
+ * ended it.
+ */
+function storedState(state: Record<string, unknown>): Record<string, unknown> {
+	if (!("runFailure" in state)) return state;
+	const stored = { ...state };
+	delete stored.runFailure;
+	return stored;
 }
 
 /**

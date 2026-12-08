@@ -38,6 +38,24 @@ export interface ThreadInfo {
 }
 
 /**
+ * Why the newest run of a thread ended without an answer, as pi's
+ * `pi.live.runFailure` records it: set in the commit that ends the run and
+ * removed when a later commit starts one, so it describes the last run only.
+ */
+export interface ThreadRunFailure {
+	/**
+	 * pi's reason, such as `model_error`, `no_model`, `faulted` or `turn_limit`
+	 * (pi-durable's `RunFailureReason`).
+	 */
+	reason: string;
+	/**
+	 * What pi recorded with it: the model's error text, which model is missing,
+	 * the error message, how the run was cut off, or the tool rounds it took.
+	 */
+	detail?: string;
+}
+
+/**
  * One conversation as `GET /threads/:id` returns it: the newest part of its
  * transcript, the thread's state, and the id the request named.
  */
@@ -46,6 +64,12 @@ export interface ThreadHistory {
 	id: string;
 	messages: AgUiMessage[];
 	state: Record<string, unknown>;
+	/**
+	 * Why the newest run ended without an answer, when it did; absent once a run
+	 * answers. An `Accept: text/event-stream` client reads it in the
+	 * `STATE_SNAPSHOT` the subscription opens with, as `snapshot.runFailure`.
+	 */
+	runFailure?: ThreadRunFailure;
 }
 
 /**

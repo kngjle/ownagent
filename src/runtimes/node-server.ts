@@ -78,7 +78,7 @@ import {
 	type SettingsView
 } from "../agent/settings.ts";
 import { exportSnapshot, importSnapshot, type OwnedState } from "../agent/ownership.ts";
-import { CORS, handle, type AgentApi, type ExtensionHttp, type OwnershipApi } from "../agent/routes.ts";
+import { CORS, handle, type AgentApi, type ExtensionHttp, type OwnershipApi, type ThreadRunFailure } from "../agent/routes.ts";
 import { openFirestoreRuntime } from "./gcp-cloudrun.ts";
 
 /**
@@ -599,6 +599,18 @@ class NodeConversation implements AgentConversation {
 	 */
 	async abort(): Promise<void> {
 		await (await this.required()).abort(BACKGROUND_CONTEXT);
+	}
+
+	/**
+	 * Why the newest run ended without an answer: pi records it in `pi.live` in
+	 * the commit that ends the run, which is the one reason a client needs and
+	 * the transcript cannot hold.
+	 */
+	async runFailure(): Promise<ThreadRunFailure | undefined> {
+		const live = await this.harness.snapshot(LiveDoc, conversationId(this.id), BACKGROUND_CONTEXT);
+		const failure = live?.runFailure;
+		if (failure === undefined) return undefined;
+		return failure.detail === undefined ? { reason: failure.reason } : { reason: failure.reason, detail: failure.detail };
 	}
 
 	/** The conversation, or the error pi's own conversation handle would throw. */

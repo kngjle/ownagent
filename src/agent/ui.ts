@@ -41,6 +41,14 @@
  * the reopened stream repeats the transcript and replays the turn in flight,
  * so the answer continues where it stopped rather than restarting.
  *
+ * A run that ends without an answer leaves nothing in the transcript, so the
+ * agent sends pi's reason in the thread's state instead (`runFailure`, which
+ * carries the reason and whatever pi recorded with it). The page shows it as
+ * one quiet line above the composer — the reason in small type, the detail
+ * under it when there is one, and a close button beside them. It goes as soon
+ * as a run starts, or when a snapshot arrives without it, and a failure the
+ * agent could not name stays where it always was: the turn's own error line.
+ *
  * It reads the whole AG-UI 1.0 event set: each family is applied as it arrives —
  * the thinking process into a collapsible `Thinking` block, the answer into the
  * transcript, tool calls and results into their own blocks, and state
@@ -232,6 +240,23 @@ details[open]>summary{margin-bottom:8px}
 
 /* ── Composer ────────────────────────────────────────────────────────── */
 .composer-wrap{flex:none;padding:6px 12px calc(8px + env(safe-area-inset-bottom))}
+/* Why the last run ended without an answer: one quiet line above the composer,
+   kept until a run starts. pi's reason rides in the thread's state, so it is
+   still there when the conversation is reopened. */
+.run-failure{max-width:760px;margin:0 auto 8px;display:flex;align-items:flex-start;gap:8px;
+ border:1px solid var(--err-line);background:var(--err-bg);color:var(--err);
+ border-radius:12px;padding:8px 8px 8px 12px;font-size:13px;line-height:1.45}
+.run-failure[hidden]{display:none}
+.run-failure>div{min-width:0}
+.run-failure p{margin:0}
+.run-failure .rf-reason{font-family:var(--mono);font-size:11.5px;color:var(--dim)}
+.run-failure .rf-reason:not(:empty)::before{content:"\\00b7  "}
+.run-failure .rf-detail{color:var(--dim);font-size:12.5px;margin-top:2px;white-space:pre-wrap;
+ word-break:break-word}
+.run-failure .rf-detail[hidden]{display:none}
+.run-failure .rf-close{flex:none;margin-left:auto;border:0;background:transparent;color:var(--dim);
+ cursor:pointer;font-size:11px;line-height:1;padding:4px;border-radius:6px}
+.run-failure .rf-close:hover{background:var(--hover);color:var(--fg)}
 .composer{max-width:760px;margin:0 auto;display:flex;align-items:flex-end;gap:8px;
  border:1px solid var(--line);border-radius:26px;background:var(--bg);box-shadow:var(--shadow);
  padding:6px 6px 6px 16px}
@@ -480,6 +505,13 @@ details[open]>summary{margin-bottom:8px}
    </div>
   </div>
   <div class="composer-wrap">
+   <div id="run-failure" class="run-failure" role="status" hidden>
+    <div>
+     <p>The last run ended without an answer<span id="run-failure-reason" class="rf-reason"></span></p>
+     <p id="run-failure-detail" class="rf-detail" hidden></p>
+    </div>
+    <button id="run-failure-close" type="button" class="rf-close" aria-label="Dismiss" title="Dismiss">&#10005;</button>
+   </div>
    <form id="form" class="composer">
     <textarea id="text" rows="1" autocomplete="off" enterkeyhint="send" aria-label="Message" placeholder="Message __NAME__"></textarea>
     <button id="send" type="button" aria-label="Send" title="Send"></button>
@@ -606,7 +638,11 @@ var column=document.getElementById("column"),logEl=document.getElementById("log"
     extHeaderRows=document.getElementById("ext-header-rows"),
     extAddHeaderButton=document.getElementById("ext-add-header"),
     extAddButton=document.getElementById("ext-add-open"),extCancelButton=document.getElementById("ext-cancel"),
-    extMessage=document.getElementById("ext-msg");
+    extMessage=document.getElementById("ext-msg"),
+    runFailure=document.getElementById("run-failure"),
+    runFailureReason=document.getElementById("run-failure-reason"),
+    runFailureDetail=document.getElementById("run-failure-detail"),
+    runFailureClose=document.getElementById("run-failure-close");
 var threadId=uuid(),threads=[],busy=false,pending=null,state={},stick=true;
 /* The open thread's live side: the subscription following it, the panel the
    running turn draws into, the retry that reopens the stream after a drop, and
@@ -1006,7 +1042,24 @@ function patch(doc,ops){
 function mergeState(ev){
   if(ev.type==="STATE_SNAPSHOT")state=ev.snapshot===undefined?{}:ev.snapshot;
   else state=patch(state,ev.delta);
+  paintFailure();
 }
+/* pi's reason for a run that ended without an answer: state.runFailure, which
+   the agent sends with the transcript a conversation is opened with and at the
+   end of a run that failed. It stays above the composer until a run starts or
+   a snapshot arrives without it, and the turn itself then says nothing twice. */
+function paintFailure(){
+  var failure=state.runFailure;
+  var shown=failure&&typeof failure==="object"&&typeof failure.reason==="string";
+  runFailure.hidden=!shown;
+  if(!shown){runFailureReason.textContent="";runFailureDetail.textContent="";runFailureDetail.hidden=true;return}
+  runFailureReason.textContent=failure.reason;
+  var detail=typeof failure.detail==="string"?failure.detail:"";
+  runFailureDetail.textContent=detail;
+  runFailureDetail.hidden=!detail;
+}
+function clearFailure(){state.runFailure=undefined;paintFailure()}
+runFailureClose.addEventListener("click",clearFailure);
 
 function tokens(usage){
   if(!usage)return "";
@@ -1025,6 +1078,8 @@ function event(ev,out){
   if(type==="RUN_STARTED"){
     out.started=Date.now();
     setStatus(out,true);
+    /* A new run takes the last one's failure with it, as pi does. */
+    clearFailure();
   }else if(type==="STEP_STARTED"){
     /* Every step — the model's turn or a tool — reads the same: dots, no name. */
     setStatus(out,true);
@@ -1116,8 +1171,9 @@ function event(ev,out){
     if(meta)line(out,"meta",meta);
   }else if(type==="RUN_ERROR"){
     out.failed=true;
-    var error=line(out,"answer err","\\u26a0 "+(ev.message||ev.code||"Error"));
-    error.className="answer err";
+    /* A reason pi recorded rides above the composer as runFailure and says it
+       once; a failure with none (the agent itself throwing) is said here. */
+    if(!state.runFailure)line(out,"answer err","\\u26a0 "+(ev.message||ev.code||"Error"));
     setStatus(out,false);
   }
 }
@@ -1177,6 +1233,8 @@ function clearColumn(){
   });
   welcome.hidden=false;
   state={};liveOut=null;unsynced=[];netNote=null;stick=true;stoppedPanel=null;
+  /* The notice above the composer belongs to the conversation on screen too. */
+  paintFailure();
 }
 function reset(){
   clearColumn();threadId=uuid();busyNow(false);renderThreads();
