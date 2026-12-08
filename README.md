@@ -324,7 +324,7 @@ both, each with a switch.
 |---|---|---|
 | **Built-in** | Ships with `ownagent`: `coding-tools` (`read` · `write` · `edit` · `bash`), `tool-search`, `codemode` | Switch it on or off. Off until you turn it on, and it cannot be removed. |
 | **Package** | A `pi-durable` `Extension` bundled into the deployment: `ownagent create mybot --target gcp --ext @scope/ext --ext ./my-ext.ts` (`upgrade` takes `--ext` too) | Switch it on or off. It cannot be added or deleted at runtime. |
-| **MCP** | A remote HTTP MCP server | Add one (URL, optional name, auth as a Bearer token or header rows), switch, reconnect, delete |
+| **MCP** | A remote HTTP MCP server | Add one (URL, optional name, auth as a Bearer token or header rows), switch, reconnect, delete. The server's own `instructions` from the handshake are added to the system prompt, so the model reads how that server wants its tools used. |
 
 The built-ins are code `ownagent` already carries, so nothing is installed for them; each switch
 keeps its choice the same way a package extension's does. `coding-tools` reaches the files and the
@@ -474,7 +474,7 @@ src/
 │   ├── settings.ts       provider switches, saved keys and the chosen model — the DB and /settings
 │   ├── providers.ts      the pi-ai provider factories a process builds
 │   ├── registry.ts       the pi Models registry: listed and custom model ids
-│   ├── mcp.ts            remote MCP servers and their tools
+│   ├── mcp.ts            remote MCP servers, their tools and instructions
 │   ├── extensions.ts     built-in and bundled package extensions, their switches, settings and /ext/<name>
 │   ├── builtins.node.ts  built-in extensions of a Node runtime (coding-tools · tool-search · codemode)
 │   ├── builtins.worker.ts built-in extensions of a Worker (tool-search)
