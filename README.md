@@ -28,8 +28,9 @@ and import, so the agent's state moves between Cloudflare, Cloud Run and your ow
 direction. Because that document carries the saved provider keys and the MCP header values as they
 are, each call is the token-guarded one for the agent it reaches: `/_export` answers to the source's
 own `AUTH_TOKEN`, `/_import` to the destination's, each sent as `Authorization: Bearer`, over HTTPS
-on Cloudflare and Cloud Run (a `server` agent is called on the address it was created with, so a TLS
-proxy in front of it makes that leg HTTPS too). The source and destination keep their own
+on Cloudflare and Cloud Run (a `server` agent is called on the address it was created with, so put a
+TLS proxy in front of it to make that leg HTTPS — without TLS, credentials travel unencrypted over
+plain HTTP). The source and destination keep their own
 `AUTH_TOKEN`s; neither is included in the snapshot. Provider API keys and MCP credentials are part
 of the state and move with it. Package extension code is the one part of the agent the snapshot
 does not carry: the list is recorded with the deployment, and `move` re-bundles it at the
