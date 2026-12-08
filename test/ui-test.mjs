@@ -1621,9 +1621,13 @@ check("runFailure 가 없는 스냅샷이 오면 안내가 사라진다", !notic
 live.push({ type: "STATE_SNAPSHOT", snapshot: { count: 2, runFailure: { reason: "faulted", detail: "컬럼 정리 시험" } } });
 await flush();
 check("다시 온 이유는 다시 보인다", noticeShown() && failureReason.textContent === "faulted");
-context.open("7");
+context.open("8");
 await flush();
-check("다른 대화로 넘어가면 지난 대화의 실패는 남지 않는다", !noticeShown() && failureReason.textContent === "", JSON.stringify({ shown: noticeShown(), reason: failureReason.textContent }));
+check(
+	"다른 대화로 넘어가면 지난 대화의 실패는 남지 않는다",
+	opened.at(-1) === "8" && !noticeShown() && failureReason.textContent === "",
+	JSON.stringify({ opened: opened.at(-1), shown: noticeShown(), reason: failureReason.textContent })
+);
 
 console.log(`\n${passed} 통과, ${failures.length} 실패`);
 if (failures.length > 0) {
