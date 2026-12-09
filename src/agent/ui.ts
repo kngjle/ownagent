@@ -43,11 +43,13 @@
  *
  * A run that ends without an answer leaves nothing in the transcript, so the
  * agent sends pi's reason in the thread's state instead (`runFailure`, which
- * carries the reason and whatever pi recorded with it). The page shows it as
- * one quiet line above the composer — the reason in small type, the detail
- * under it when there is one, and a close button beside them. It goes as soon
- * as a run starts, or when a snapshot arrives without it, and a failure the
- * agent could not name stays where it always was: the turn's own error line.
+ * carries the reason and whatever pi recorded with it). The page marks the
+ * last user message with a small red `!` outside the bubble's lower left, so
+ * the right-aligned line stays as it is; hovering it on a desktop, or tapping
+ * it on a phone, opens the reason and its detail in a tooltip that a tap
+ * outside closes. It goes as soon as a run starts, or when a snapshot arrives
+ * without it, and a failure the agent could not name gets the same badge out
+ * of the turn's own error.
  *
  * It reads the whole AG-UI 1.0 event set: each family is applied as it arrives —
  * the thinking process into a collapsible `Thinking` block, the answer into the
@@ -164,9 +166,24 @@ button{font:inherit;color:inherit}
 
 /* ── Turns ───────────────────────────────────────────────────────────── */
 .turn{display:flex;flex-direction:column;min-width:0}
-.turn.user{align-items:flex-end}
+.turn.user{align-items:flex-end;flex-direction:row;justify-content:flex-end;gap:7px}
 .bubble{max-width:82%;background:var(--bubble);padding:10px 16px;border-radius:20px;
  white-space:pre-wrap;word-break:break-word;font-size:15px}
+/* Why the last run ended without an answer: a small red exclamation dot under
+   the left of the last user bubble, outside it so the right-aligned line is
+   untouched. It opens pi's reason in a tooltip on hover, and on a tap on a
+   phone. */
+.run-badge{order:-1;flex:none;width:17px;height:17px;margin-bottom:5px;padding:0;
+ border:0;border-radius:50%;background:var(--err);color:var(--bg);font:700 11px/1 var(--mono);
+ display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
+.run-badge[hidden]{display:none}
+.run-badge:hover{filter:brightness(1.1)}
+.run-badge:focus-visible{outline:2px solid var(--err);outline-offset:2px}
+.run-tip{position:fixed;z-index:60;left:8px;top:8px;max-width:min(340px,calc(100vw - 16px));
+ background:var(--bg);color:var(--fg);border:1px solid var(--err-line);border-radius:10px;
+ box-shadow:0 8px 24px rgba(0,0,0,.18);padding:8px 11px;font-size:12.5px;line-height:1.5;
+ font-weight:400;text-align:left;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere}
+.run-tip[hidden]{display:none}
 .turn.ai{align-items:stretch}
 .content{min-width:0;display:flex;flex-direction:column;gap:10px}
 .status{font-size:13px;color:var(--dim);display:flex;align-items:center;gap:7px}
@@ -240,23 +257,6 @@ details[open]>summary{margin-bottom:8px}
 
 /* ── Composer ────────────────────────────────────────────────────────── */
 .composer-wrap{flex:none;padding:6px 12px calc(8px + env(safe-area-inset-bottom))}
-/* Why the last run ended without an answer: one quiet line above the composer,
-   kept until a run starts. pi's reason rides in the thread's state, so it is
-   still there when the conversation is reopened. */
-.run-failure{max-width:760px;margin:0 auto 8px;display:flex;align-items:flex-start;gap:8px;
- border:1px solid var(--err-line);background:var(--err-bg);color:var(--err);
- border-radius:12px;padding:8px 8px 8px 12px;font-size:13px;line-height:1.45}
-.run-failure[hidden]{display:none}
-.run-failure>div{min-width:0}
-.run-failure p{margin:0}
-.run-failure .rf-reason{font-family:var(--mono);font-size:11.5px;color:var(--dim)}
-.run-failure .rf-reason:not(:empty)::before{content:"\\00b7  "}
-.run-failure .rf-detail{color:var(--dim);font-size:12.5px;margin-top:2px;white-space:pre-wrap;
- word-break:break-word}
-.run-failure .rf-detail[hidden]{display:none}
-.run-failure .rf-close{flex:none;margin-left:auto;border:0;background:transparent;color:var(--dim);
- cursor:pointer;font-size:11px;line-height:1;padding:4px;border-radius:6px}
-.run-failure .rf-close:hover{background:var(--hover);color:var(--fg)}
 .composer{max-width:760px;margin:0 auto;display:flex;align-items:flex-end;gap:8px;
  border:1px solid var(--line);border-radius:26px;background:var(--bg);box-shadow:var(--shadow);
  padding:6px 6px 6px 16px}
@@ -505,13 +505,6 @@ details[open]>summary{margin-bottom:8px}
    </div>
   </div>
   <div class="composer-wrap">
-   <div id="run-failure" class="run-failure" role="status" hidden>
-    <div>
-     <p>The last run ended without an answer<span id="run-failure-reason" class="rf-reason"></span></p>
-     <p id="run-failure-detail" class="rf-detail" hidden></p>
-    </div>
-    <button id="run-failure-close" type="button" class="rf-close" aria-label="Dismiss" title="Dismiss">&#10005;</button>
-   </div>
    <form id="form" class="composer">
     <textarea id="text" rows="1" autocomplete="off" enterkeyhint="send" aria-label="Message" placeholder="Message __NAME__"></textarea>
     <button id="send" type="button" aria-label="Send" title="Send"></button>
@@ -520,6 +513,7 @@ details[open]>summary{margin-bottom:8px}
   </div>
  </main>
 </div>
+<div id="run-failure-tip" class="run-tip" role="tooltip" hidden></div>
 <div id="ext-sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="ext-title">
  <div class="card mcp-card">
   <header class="card-head">
@@ -639,10 +633,7 @@ var column=document.getElementById("column"),logEl=document.getElementById("log"
     extAddHeaderButton=document.getElementById("ext-add-header"),
     extAddButton=document.getElementById("ext-add-open"),extCancelButton=document.getElementById("ext-cancel"),
     extMessage=document.getElementById("ext-msg"),
-    runFailure=document.getElementById("run-failure"),
-    runFailureReason=document.getElementById("run-failure-reason"),
-    runFailureDetail=document.getElementById("run-failure-detail"),
-    runFailureClose=document.getElementById("run-failure-close");
+    failTip=document.getElementById("run-failure-tip");
 var threadId=uuid(),threads=[],busy=false,pending=null,state={},stick=true;
 /* The open thread's live side: the subscription following it, the panel the
    running turn draws into, the retry that reopens the stream after a drop, and
@@ -676,7 +667,12 @@ function headers(extra){
 function uuid(){return crypto.randomUUID?crypto.randomUUID():"thr-"+Date.now()+"-"+Math.random().toString(36).slice(2)}
 function nearBottom(){return logEl.scrollHeight-logEl.scrollTop-logEl.clientHeight<120}
 function bottom(force){if(force||stick)logEl.scrollTop=logEl.scrollHeight}
-logEl.addEventListener("scroll",function(){stick=nearBottom()});
+logEl.addEventListener("scroll",function(){
+  stick=nearBottom();
+  /* The tip is fixed to the window: follow the badge it hangs under. */
+  if(failTip&&!failTip.hidden)placeFailureTip();
+});
+window.addEventListener("resize",function(){if(failTip&&!failTip.hidden)placeFailureTip()});
 
 /* ── Copy ────────────────────────────────────────────────────────────── */
 function flash(button,label){
@@ -856,11 +852,17 @@ column.addEventListener("click",function(e){
 });
 
 /* ── Turns ───────────────────────────────────────────────────────────── */
+/* A user turn is the bubble alone; the failure badge joins it at the bubble's
+   left only when the run it started ended without an answer. */
 function userTurn(text){
   welcome.hidden=true;
   var turn=document.createElement("div");turn.className="turn user";
   var bubble=document.createElement("div");bubble.className="bubble";bubble.textContent=text;
-  turn.appendChild(bubble);column.appendChild(turn);bottom(true);
+  turn.appendChild(bubble);column.appendChild(turn);
+  /* A new message leaves the last one's failure behind: the badge belongs to
+     the turn it was drawn under. */
+  hideFailure();
+  lastUserTurn=turn;bottom(true);
 }
 function aiText(text){
   welcome.hidden=true;
@@ -1046,20 +1048,98 @@ function mergeState(ev){
 }
 /* pi's reason for a run that ended without an answer: state.runFailure, which
    the agent sends with the transcript a conversation is opened with and at the
-   end of a run that failed. It stays above the composer until a run starts or
-   a snapshot arrives without it, and the turn itself then says nothing twice. */
-function paintFailure(){
-  var failure=state.runFailure;
-  var shown=failure&&typeof failure==="object"&&typeof failure.reason==="string";
-  runFailure.hidden=!shown;
-  if(!shown){runFailureReason.textContent="";runFailureDetail.textContent="";runFailureDetail.hidden=true;return}
-  runFailureReason.textContent=failure.reason;
+   end of a run that failed. The last user message carries it as a small red
+   exclamation dot at the bubble's lower left — hovered on a desktop, tapped on
+   a phone — whose tooltip holds the reason and its detail as they are. It stays
+   until a run starts or a snapshot arrives without it, and the turn says
+   nothing twice: a reason in the state speaks through the badge, and only a
+   failure the agent could not name gets one from the turn's own error. */
+var lastUserTurn=null,failBadge=null,failText="",failPinned=false,failLine=null;
+/* The reason and its detail as pi wrote them, joined by a middle dot, or
+   whichever of the two there is when only one came. */
+function failureText(failure){
+  if(!failure||typeof failure!=="object")return "";
+  var reason=typeof failure.reason==="string"?failure.reason:"";
   var detail=typeof failure.detail==="string"?failure.detail:"";
-  runFailureDetail.textContent=detail;
-  runFailureDetail.hidden=!detail;
+  return reason&&detail?reason+" \u00b7 "+detail:reason||detail;
 }
-function clearFailure(){state.runFailure=undefined;paintFailure()}
-runFailureClose.addEventListener("click",clearFailure);
+function badgeNode(){
+  if(failBadge)return failBadge;
+  var badge=document.createElement("button");
+  badge.type="button";badge.className="run-badge";badge.hidden=true;
+  badge.textContent="!";
+  /* A desktop reads it on hover; a phone, where there is no hover, on a tap
+     that pins it until another tap or one outside closes it. */
+  badge.addEventListener("mouseenter",function(){if(!failPinned)openFailureTip()});
+  badge.addEventListener("mouseleave",function(){if(!failPinned)closeFailureTip()});
+  badge.addEventListener("focus",function(){if(!failPinned)openFailureTip()});
+  badge.addEventListener("blur",function(){if(!failPinned)closeFailureTip()});
+  badge.addEventListener("click",function(e){
+    if(e&&e.preventDefault)e.preventDefault();
+    if(failPinned){failPinned=false;closeFailureTip()}else{failPinned=true;openFailureTip()}
+  });
+  failBadge=badge;
+  return badge;
+}
+function openFailureTip(){
+  if(!failBadge||failBadge.hidden||!failText)return;
+  failTip.textContent=failText;failTip.hidden=false;
+  failBadge.setAttribute("aria-expanded","true");
+  placeFailureTip();
+}
+function closeFailureTip(){
+  if(!failTip||failTip.hidden)return;
+  failTip.hidden=true;
+  if(failBadge)failBadge.setAttribute("aria-expanded","false");
+}
+/* Above the badge and kept inside the window: on a phone the badge sits at the
+   left edge of the bubble, so a tip hung off its right would run off screen. */
+function placeFailureTip(){
+  if(!failBadge||failTip.hidden)return;
+  var at=failBadge.getBoundingClientRect();
+  var box=failTip.getBoundingClientRect();
+  var width=window.innerWidth||0,height=window.innerHeight||0;
+  var left=at.left||0,top=(at.top||0)-8-(box.height||0);
+  left=Math.max(8,Math.min(left,width-8-(box.width||0)));
+  if(top<8)top=Math.min((at.top||0)+(at.height||0)+8,Math.max(8,height-8-(box.height||0)));
+  failTip.style.left=left+"px";failTip.style.top=top+"px";
+}
+function hideFailure(){
+  failText="";failPinned=false;closeFailureTip();
+  if(failBadge){
+    failBadge.hidden=true;failBadge.setAttribute("aria-expanded","false");
+    if(failBadge.parentNode)failBadge.parentNode.removeChild(failBadge);
+  }
+  if(failLine&&failLine.parentNode)failLine.parentNode.removeChild(failLine);
+  failLine=null;
+}
+function showFailure(text){
+  if(!text){hideFailure();return}
+  failText=text;
+  if(lastUserTurn){
+    var badge=badgeNode();
+    badge.setAttribute("aria-label",text);badge.title=text;
+    badge.hidden=false;lastUserTurn.appendChild(badge);
+    if(failLine&&failLine.parentNode)failLine.parentNode.removeChild(failLine);
+    failLine=null;
+  }else{
+    /* No user turn to hang it under (a page that never sent or opened a
+       message): one quiet line at the foot of the conversation instead. */
+    if(!failLine){failLine=columnNote("");failLine.className="note err"}
+    failLine.textContent=text;
+  }
+  if(failTip&&!failTip.hidden)openFailureTip();
+}
+function paintFailure(){showFailure(failureText(state.runFailure))}
+function clearFailure(){state.runFailure=undefined;hideFailure()}
+/* A tap anywhere but the badge or its tip unpins the tip. */
+function dismissFailureTip(e){
+  if(!failPinned)return;
+  var target=e&&e.target;
+  if(target===failBadge||target===failTip)return;
+  failPinned=false;closeFailureTip();
+}
+if(document.addEventListener)document.addEventListener("click",dismissFailureTip);
 
 function tokens(usage){
   if(!usage)return "";
@@ -1171,9 +1251,11 @@ function event(ev,out){
     if(meta)line(out,"meta",meta);
   }else if(type==="RUN_ERROR"){
     out.failed=true;
-    /* A reason pi recorded rides above the composer as runFailure and says it
-       once; a failure with none (the agent itself throwing) is said here. */
-    if(!state.runFailure)line(out,"answer err","\\u26a0 "+(ev.message||ev.code||"Error"));
+    /* A reason pi recorded rides in the state as runFailure and the badge under
+       the user's message says it; a failure with none (the agent itself
+       throwing) gets the same badge from the event's own message, so the turn
+       never writes it twice. */
+    if(!failureText(state.runFailure))showFailure(ev.message||ev.code||"Error");
     setStatus(out,false);
   }
 }
@@ -1233,8 +1315,9 @@ function clearColumn(){
   });
   welcome.hidden=false;
   state={};liveOut=null;unsynced=[];netNote=null;stick=true;stoppedPanel=null;
-  /* The notice above the composer belongs to the conversation on screen too. */
-  paintFailure();
+  /* The badge under the last message belongs to the conversation on screen
+     too. */
+  lastUserTurn=null;paintFailure();
 }
 function reset(){
   clearColumn();threadId=uuid();busyNow(false);renderThreads();

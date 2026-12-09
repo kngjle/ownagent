@@ -23,10 +23,12 @@
 //  - RUN_FINISHED 는 `in · out` 과 함께 그 턴이 걸린 시간(`3.4s`)을 한 줄로 남기고,
 //    usage 가 없어도 시간은 남긴다. 도구 상자는 `tool calling <이름>` 이고, 결과 뒤에는
 //    `tool <이름> <시간>` 으로 바뀐다.
-//  - 답 없이 끝난 실행의 이유는 STATE_SNAPSHOT 의 `runFailure` 로 온다. 컴포저 위 한 줄에
-//    이유(작은 고정폭 글씨)와 설명을 보이고 닫기 버튼을 두며, RUN_STARTED·runFailure 없는
-//    스냅샷·다른 대화로 옮기면 사라진다. 그 이유가 이미 안내에 있으면 턴은 오류를 다시
-//    적지 않고, 이유가 없는 실패(에이전트가 스스로 던진 것)만 턴의 오류 줄로 남는다.
+//  - 답 없이 끝난 실행의 이유는 STATE_SNAPSHOT 의 `runFailure` 로 온다. 마지막 사용자
+//    말풍선의 왼쪽 아래에 작은 빨간 `!` 배지로 붙고, hover(데스크톱)·tap(모바일)에
+//    `reason · detail` 을 그대로 보여 주는 툴팁이 뜨며 바깥을 탭하면 닫힌다. RUN_STARTED·
+//    runFailure 없는 스냅샷·다른 대화로 옮기면 사라진다. 그 이유가 이미 배지에 있으면
+//    턴은 오류를 다시 적지 않고, 이유가 없는 실패(에이전트가 스스로 던진 것)도 같은
+//    배지로 한 번만 말한다.
 //  - 실행 중임은 `.status` 줄의 글자 없는 점 세 개가 은은하게 움직이는 것으로만
 //    보여 준다(`aria-label` 외에는 낱말이 없다). RUN_STARTED·STEP_STARTED 에 뜨고,
 //    답변(TEXT_MESSAGE_*)이 시작되면 사라지며, 그 턴에 다음 STEP_STARTED 가 오면
@@ -1009,9 +1011,18 @@ const errorLine = errorTurn.children.find((child) => child.classList.contains("s
 check("오류 전에도 점이 떠 있다", dotsOf(errorLine).length === 3 && errorLine.classList.contains("busy"), errorLine?.className);
 live.push({ type: "RUN_ERROR", message: "모델 호출 실패" });
 await flush();
+const errorBadge = [...column.children]
+	.reverse()
+	.find((node) => node.className === "turn user")
+	?.children.find((child) => child.classList.contains("run-badge"));
 check(
-	"RUN_ERROR 면 점을 거두고 오류만 남긴다",
-	dotsOf(errorLine).length === 0 && !errorLine.classList.contains("busy") && seen().includes("모델 호출 실패"),
+	"RUN_ERROR 면 점을 거두고 그 이유를 사용자 말풍선의 ! 배지로 옮긴다",
+	dotsOf(errorLine).length === 0 &&
+		!errorLine.classList.contains("busy") &&
+		!!errorBadge &&
+		errorBadge.hidden === false &&
+		errorBadge.getAttribute("aria-label") === "모델 호출 실패" &&
+		!seen().includes("모델 호출 실패"),
 	`${dotsOf(errorLine).length}개: ${drawn().join(" | ")}`
 );
 
@@ -1556,78 +1567,148 @@ check("설정 안내의 링크는 모델 시트를 추가 폼과 함께 연다",
 
 // ── 실패한 실행의 이유: STATE_SNAPSHOT 의 runFailure ─────────────────────
 //  답 없이 끝난 실행은 기록에 남는 것이 없으므로, 그 이유는 스레드의 state 와
-//  함께 STATE_SNAPSHOT 의 runFailure 로 온다. 컴포저 위 한 줄로만 보여 주고,
+//  함께 STATE_SNAPSHOT 의 runFailure 로 온다. 마지막 사용자 말풍선의 왼쪽
+//  바깥 아래에 작은 빨간 `!` 배지로 붙고, hover(데스크톱)·tap(모바일)에
+//  `reason · detail` 을 그대로 보여 주는 툴팁이 뜨며, 바깥을 탭하면 닫힌다.
 //  새 실행이 시작되거나 이유 없는 스냅샷이 오면 사라진다.
-const failureBox = element("run-failure");
-const failureReason = element("run-failure-reason");
-const failureDetail = element("run-failure-detail");
-const failureClose = element("run-failure-close");
-const noticeShown = () => failureBox.hidden === false;
-const failureMarkup = html.slice(html.indexOf('<div id="run-failure"'), html.indexOf('<div id="run-failure"') + 420);
+const failureTip = element("run-failure-tip");
+/** The last user turn drawn in the column. */
+const lastUserTurn = () => [...column.children].reverse().find((node) => node.className === "turn user");
+/** The failure badge under the last user message, when the page drew one. */
+const failureBadge = () => lastUserTurn()?.children.find((child) => child.classList.contains("run-badge")) ?? null;
+const badgeShown = () => {
+	const badge = failureBadge();
+	return !!badge && badge.hidden === false;
+};
+const badgeText = () => failureBadge()?.getAttribute("aria-label") ?? "";
+const tipShown = () => failureTip.hidden === false;
+const tipMarkup = html.slice(html.indexOf('<div id="run-failure-tip"'), html.indexOf('<div id="run-failure-tip"') + 120);
 check(
-	"실패 안내는 컴포저 위에 이유·설명·닫기를 가진 한 줄로 있고, 처음에는 숨어 있다",
-	/<div id="run-failure" class="run-failure" role="status" hidden>[\s\S]*?<span id="run-failure-reason" class="rf-reason"><\/span>[\s\S]*?<p id="run-failure-detail" class="rf-detail" hidden><\/p>[\s\S]*?<button id="run-failure-close"/.test(
-		html
-	) && failureBox.hidden === true,
-	failureMarkup
+	"실패 표시는 컴포저 위 배너가 아니라 말풍선 배지와 화면에 붙는 툴팁이다",
+	!/id="run-failure"/.test(html) &&
+		/<div id="run-failure-tip" class="run-tip" role="tooltip" hidden><\/div>/.test(html) &&
+		failureTip.hidden === true,
+	tipMarkup
 );
 check(
-	"그 한 줄은 담백하다: 얇은 테두리, 작은 이유, 한 줄 설명",
-	/\.run-failure\{[^}]*border:1px solid var\(--err-line\)/.test(html) &&
-		/\.run-failure\[hidden\]\{display:none\}/.test(html) &&
-		/\.run-failure \.rf-reason\{[^}]*font-family:var\(--mono\)/.test(html) &&
-		/\.run-failure \.rf-detail\{[^}]*white-space:pre-wrap/.test(html),
-	failureMarkup
+	"배지는 말풍선 왼쪽 바깥에 앉고 툴팁은 화면 폭 안에 고정된다",
+	/\.turn\.user\{[^}]*flex-direction:row[^}]*justify-content:flex-end/.test(html) &&
+		/\.run-badge\{[^}]*order:-1[^}]*border-radius:50%/.test(html) &&
+		/\.run-badge\[hidden\]\{display:none\}/.test(html) &&
+		/\.run-tip\{[^}]*position:fixed[^}]*max-width:min\(340px,calc\(100vw - 16px\)\)/.test(html),
+	"배지·툴팁 CSS 가 다르다"
 );
-check("처음에는 실패 안내가 없다", !noticeShown());
+check("처음에는 실패 배지가 없다", !badgeShown() && !tipShown(), JSON.stringify({ badge: badgeShown(), tip: tipShown() }));
 
 live.push({ type: "STATE_SNAPSHOT", snapshot: { count: 2, runFailure: { reason: "model_error", detail: "429 Too Many Requests" } } });
 await flush();
 check(
-	"runFailure 가 오면 이유와 설명을 그대로 보인다",
-	noticeShown() && failureReason.textContent === "model_error" && failureDetail.textContent === "429 Too Many Requests" && failureDetail.hidden === false,
-	JSON.stringify({ shown: noticeShown(), reason: failureReason.textContent, detail: failureDetail.textContent, hidden: failureDetail.hidden })
+	"runFailure 가 오면 마지막 사용자 말풍선 왼쪽 아래에 ! 배지가 붙는다",
+	badgeShown() && failureBadge().textContent === "!",
+	JSON.stringify({ shown: badgeShown(), text: failureBadge()?.textContent })
 );
-check("그 이유는 대화 컬럼이 아니라 컴포저 위에서만 보인다", !seen().includes("429 Too Many Requests"), drawn().join(" | "));
+check(
+	"배지는 그 대화의 마지막 사용자 말풍선에 있고, 읽어 주는 이름은 이유와 설명 그대로다",
+	lastUserTurn().children.some((child) => child.className === "bubble" && child.text === "모델 없이") && badgeText() === "model_error · 429 Too Many Requests",
+	JSON.stringify({ bubble: lastUserTurn()?.children.map((child) => child.className), label: badgeText() })
+);
+check("툴팁은 배지를 누르기 전에는 닫혀 있다", !tipShown());
 
-// A turn that ends that way says it once: the notice, not a second line in the turn.
+failureBadge().dispatch("mouseenter");
+check(
+	"데스크톱에서 배지에 마우스를 올리면 이유와 설명을 그대로 보여 준다",
+	tipShown() && failureTip.textContent === "model_error · 429 Too Many Requests",
+	JSON.stringify({ shown: tipShown(), text: failureTip.textContent })
+);
+check(
+	"툴팁은 화면 안쪽 좌표에 놓인다",
+	!Number.isNaN(parseFloat(failureTip.style.left)) && !Number.isNaN(parseFloat(failureTip.style.top)),
+	JSON.stringify({ left: failureTip.style.left, top: failureTip.style.top })
+);
+failureBadge().dispatch("mouseleave");
+check("마우스가 떠나면 툴팁이 닫힌다", !tipShown());
+
+failureBadge().dispatch("click");
+check("모바일에서는 배지를 탭하면 툴팁이 열린다", tipShown() && failureTip.textContent.startsWith("model_error"), JSON.stringify({ shown: tipShown() }));
+failureBadge().dispatch("click");
+check("한 번 더 탭하면 툴팁이 닫힌다", !tipShown());
+failureBadge().dispatch("click");
+document.dispatch("click", { target: element("text") });
+check("바깥을 탭하면 툴팁이 닫힌다", !tipShown());
+check("그 이유는 대화 컬럼에 다시 적히지 않는다", !seen().includes("429 Too Many Requests"), drawn().join(" | "));
+
+// A turn that ends that way says it once: the badge, not a second line in the turn.
 live.push({ type: "RUN_STARTED", threadId: "7", runId: "r-notice", protocolVersion: "1.0" });
 await flush();
-check("새 실행이 시작되면 실패 안내는 사라진다", !noticeShown());
+check("새 실행이 시작되면 배지와 툴팁이 사라진다", !badgeShown() && !tipShown());
 live.push({ type: "STATE_SNAPSHOT", snapshot: { count: 2, runFailure: { reason: "model_error", detail: "중복 표시 시험" } } });
 await flush();
 live.push({ type: "RUN_ERROR", message: "중복 표시 시험", code: "model_error" });
 await flush();
 check(
-	"이유가 이미 안내에 있으면 그 턴은 오류를 다시 적지 않는다",
-	noticeShown() && !seen().includes("중복 표시 시험"),
+	"이유가 이미 배지에 있으면 그 턴은 오류를 다시 적지 않는다",
+	badgeShown() && !seen().includes("중복 표시 시험"),
 	drawn().join(" | ")
 );
 
-failureClose.dispatch("click");
-await flush();
-check("닫기를 누르면 안내가 사라진다", !noticeShown());
 live.push({ type: "STATE_SNAPSHOT", snapshot: { count: 2, runFailure: { reason: "no_model" } } });
 await flush();
-check(
-	"pi 가 남긴 설명이 없으면 이유만 보인다",
-	noticeShown() && failureReason.textContent === "no_model" && failureDetail.hidden === true && failureDetail.textContent === "",
-	JSON.stringify({ reason: failureReason.textContent, detail: failureDetail.textContent, hidden: failureDetail.hidden })
-);
+check("pi 가 남긴 설명이 없으면 이유만 보인다", badgeShown() && badgeText() === "no_model", JSON.stringify({ label: badgeText() }));
+live.push({ type: "STATE_SNAPSHOT", snapshot: { count: 2, runFailure: { detail: "socket hang up" } } });
+await flush();
+check("이유가 없고 설명만 있어도 그것을 보인다", badgeShown() && badgeText() === "socket hang up", JSON.stringify({ label: badgeText() }));
 live.push({ type: "STATE_SNAPSHOT", snapshot: { count: 2 } });
 await flush();
-check("runFailure 가 없는 스냅샷이 오면 안내가 사라진다", !noticeShown());
+check("runFailure 가 없는 스냅샷이 오면 배지가 사라진다", !badgeShown() && !tipShown());
+
+// A failure the agent could not name: the event's own message rides the same badge.
+live.push({ type: "RUN_ERROR", message: "boom", code: "agent_error" });
+await flush();
+check(
+	"이유 없는 실패도 같은 배지로 한 번만 말한다",
+	badgeShown() && badgeText() === "boom" && !seen().includes("boom"),
+	JSON.stringify({ shown: badgeShown(), label: badgeText(), column: drawn().join(" | ") })
+);
+
+// The badge belongs to the turn it was drawn under: a new message leaves it behind.
+live.push({ type: "STATE_SNAPSHOT", snapshot: { count: 2, runFailure: { reason: "faulted", detail: "새 메시지 시험" } } });
+await flush();
+check("다시 온 이유는 다시 보인다", badgeShown(), JSON.stringify({ label: badgeText() }));
+await send("새 메시지");
+check(
+	"새 메시지를 보내면 지난 배지는 그 말풍선에 남지 않는다",
+	!badgeShown() && lastUserTurn().children.some((child) => child.className === "bubble" && child.text === "새 메시지"),
+	JSON.stringify(lastUserTurn()?.children.map((child) => child.className))
+);
 
 live.push({ type: "STATE_SNAPSHOT", snapshot: { count: 2, runFailure: { reason: "faulted", detail: "컬럼 정리 시험" } } });
 await flush();
-check("다시 온 이유는 다시 보인다", noticeShown() && failureReason.textContent === "faulted");
+check("다시 온 이유는 다시 보인다", badgeShown(), JSON.stringify({ label: badgeText() }));
 context.open("8");
 await flush();
 check(
 	"다른 대화로 넘어가면 지난 대화의 실패는 남지 않는다",
-	opened.at(-1) === "8" && !noticeShown() && failureReason.textContent === "",
-	JSON.stringify({ opened: opened.at(-1), shown: noticeShown(), reason: failureReason.textContent })
+	opened.at(-1) === "8" && !badgeShown() && failureTip.hidden === true,
+	JSON.stringify({ opened: opened.at(-1), shown: badgeShown(), tip: failureTip.hidden })
 );
+
+// An exception: a failure with no user message to hang it under stays one quiet
+// line at the foot of the conversation.
+context.showWelcome();
+await flush();
+live.push({ type: "STATE_SNAPSHOT", snapshot: { count: 2, runFailure: { reason: "faulted", detail: "말풍선 없음" } } });
+await flush();
+context.mergeState({ type: "STATE_SNAPSHOT", snapshot: { runFailure: { reason: "faulted", detail: "말풍선 없음" } } });
+await flush();
+const failureLine = column.children.find((node) => node.className === "note err");
+check(
+	"사용자 말풍선이 하나도 없으면 조용한 한 줄로 남는다",
+	!!failureLine && failureLine.textContent === "faulted · 말풍선 없음" && !badgeShown(),
+	JSON.stringify({ line: failureLine?.textContent, children: column.children.map((node) => node.className) })
+);
+context.mergeState({ type: "STATE_SNAPSHOT", snapshot: {} });
+await flush();
+check("그 한 줄도 이유가 사라지면 함께 사라진다", !column.children.some((node) => node.className === "note err"));
 
 console.log(`\n${passed} 통과, ${failures.length} 실패`);
 if (failures.length > 0) {
