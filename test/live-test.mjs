@@ -218,6 +218,17 @@ function slowDeployment() {
 			failure = detail === undefined ? { reason } : { reason, detail };
 			finished({ status: "unanswered", reason });
 			await tick();
+		},
+		/**
+		 * End the turn without an answer and with no `pi.live.runFailure` detail: the
+		 * only record of the error is the assistant entry pi wrote it to.
+		 */
+		async failAtEntry(reason, errorMessage) {
+			const message = { role: "assistant", content: [], timestamp: 99, errorMessage };
+			entries.push({ id: entries.length + 1, conversationId: 2, kind: "assistant", model: [message] });
+			failure = { reason };
+			finished({ status: "unanswered", reason });
+			await tick();
 		}
 	};
 }
@@ -445,6 +456,139 @@ function frames(response) {
 		deployment.saved.length > 0 && deployment.saved.every((row) => !("runFailure" in row.state)),
 		JSON.stringify(deployment.saved)
 	);
+}
+
+// ── 실패 설명 정규화 ──────────────────────────────────────────────
+//  프로바이더는 실패를 JSON 으로 답하고, Gemini SDK 는 그 안에 다시 JSON 문자열로
+//  진짜 오류를 넣는다. 화면에 한 줄로 보일 문장은 그 몇 겹 안쪽에 있으므로,
+//  `runFailure.detail` 과 `RUN_ERROR.message` 는 정규화한 한 줄로 나간다.
+const GEMINI_429 = JSON.stringify({
+	error: {
+		message: JSON.stringify({
+			error: {
+				code: 429,
+				message: "You exceeded your current quota,\nplease check your plan and billing details.",
+				status: "RESOURCE_EXHAUSTED"
+			}
+		})
+	}
+});
+const GEMINI_429_TEXT = "429: You exceeded your current quota, please check your plan and billing details.";
+/** The shape the brief names verbatim: the SDK's message is JSON text with `\n` escapes in it. */
+const GEMINI_LITERAL =
+	'{"error":{"message":"{\\n \\"error\\": {\\n \\"code\\": 429, \\"message\\": \\"You exceeded your current quota, please check your plan and billing details.\\"}}"}}';
+const OPENAI_JSON = JSON.stringify({
+	error: {
+		message:
+			"Incorrect API key provided: sk-abc***. You can find your API key at https://platform.openai.com/account/api-keys.",
+		type: "invalid_request_error",
+		param: null,
+		code: "invalid_api_key"
+	}
+});
+const OPENAI_TEXT =
+	"Incorrect API key provided: sk-abc***. You can find your API key at https://platform.openai.com/account/api-keys.";
+const ANTHROPIC_JSON = JSON.stringify({
+	type: "error",
+	error: {
+		type: "invalid_request_error",
+		message: "max_tokens: 8192 > 4096, which is the maximum allowed number of output tokens"
+	}
+});
+const CLOUDFLARE_JSON = JSON.stringify({
+	result: null,
+	success: false,
+	errors: [{ code: 10000, message: "Authentication error" }],
+	messages: []
+});
+const LONG_TEXT = `Model error: ${("the provider returned an unreadable answer and no more detail ".repeat(6)).trim()}`.trim();
+
+{
+	const cases = [
+		["Gemini 429 중첩 JSON 은 안쪽 메시지와 코드만", GEMINI_429, GEMINI_429_TEXT],
+		["SDK 가 준 JSON 문자열 그대로도 같은 한 줄", GEMINI_LITERAL, GEMINI_429_TEXT],
+		["OpenAI 의 error.message 만 남긴다", OPENAI_JSON, OPENAI_TEXT],
+		[
+			"Anthropic 의 type/error 래퍼를 지난다",
+			ANTHROPIC_JSON,
+			"max_tokens: 8192 > 4096, which is the maximum allowed number of output tokens"
+		],
+		["Cloudflare 의 errors[0] 을 꺼낸다", CLOUDFLARE_JSON, "10000: Authentication error"],
+		[
+			"JSON 이 아닌 설명은 그대로 둔다",
+			"AiError: you have used up your daily free quota.",
+			"AiError: you have used up your daily free quota."
+		],
+		["줄바꿈과 공백은 한 칸으로 접는다", "line one\n\n   line two\tthree", "line one line two three"],
+		["깨진 JSON 은 원문 그대로", '{ "error": ', '{ "error":']
+	];
+	for (const [name, raw, expected] of cases) {
+		const deployment = slowDeployment();
+		deployment.setFailure("model_error", raw);
+		const history = await deployment.agent.threadHistory("thr-live");
+		check(
+			`실패 설명: ${name}`,
+			history?.runFailure?.detail === expected,
+			JSON.stringify(history?.runFailure)
+		);
+	}
+}
+{
+	// Nothing in the detail, and a detail too long for a banner.
+	const blank = slowDeployment();
+	blank.setFailure("model_error", "   ");
+	check(
+		"실패 설명이 빈 문자열이면 이유만 싣는다",
+		JSON.stringify((await blank.agent.threadHistory("thr-live"))?.runFailure) === JSON.stringify({ reason: "model_error" }),
+		JSON.stringify((await blank.agent.threadHistory("thr-live"))?.runFailure)
+	);
+
+	const long = slowDeployment();
+	long.setFailure("model_error", LONG_TEXT);
+	const detail = (await long.agent.threadHistory("thr-live"))?.runFailure?.detail;
+	check("긴 설명은 280자에서 … 로 자른다", detail?.length === 280 && detail.endsWith("…"), `${detail?.length} ${detail?.slice(-12)}`);
+}
+{
+	// A turn failing while a client follows it: the RUN_ERROR says the same one line.
+	const deployment = slowDeployment();
+	const background = [];
+	deployment.agent.acceptedRun({ threadId: "thr-live", runId: "run-format", prompt: "시작" }, (work) =>
+		background.push(work)
+	);
+	await tick();
+	const watching = frames(await deployment.agent.subscribe("thr-live", new AbortController().signal));
+	await watching.until((events) => events.some((event) => event.type === "RUN_STARTED"));
+	await deployment.fail("model_error", GEMINI_429);
+	await watching.until((events) => events.some((event) => event.type === "RUN_ERROR"));
+	const error = watching.events.find((event) => event.type === "RUN_ERROR");
+	const failed = watching.events.filter((event) => event.type === "STATE_SNAPSHOT").at(-1);
+	check("RUN_ERROR 메시지도 정규화한다", error?.message === GEMINI_429_TEXT, JSON.stringify(error));
+	check("스냅샷의 detail 도 같은 한 줄이다", failed?.snapshot?.runFailure?.detail === GEMINI_429_TEXT, JSON.stringify(failed?.snapshot));
+	await watching.cancel();
+	await Promise.allSettled(background);
+}
+{
+	// pi left no detail: the RUN_ERROR falls back to the transcript's entry, which
+	// is JSON of the same kind.
+	const deployment = slowDeployment();
+	const background = [];
+	deployment.agent.acceptedRun({ threadId: "thr-live", runId: "run-entry", prompt: "시작" }, (work) =>
+		background.push(work)
+	);
+	await tick();
+	const watching = frames(await deployment.agent.subscribe("thr-live", new AbortController().signal));
+	await watching.until((events) => events.some((event) => event.type === "RUN_STARTED"));
+	await deployment.failAtEntry("model_error", OPENAI_JSON);
+	await watching.until((events) => events.some((event) => event.type === "RUN_ERROR"));
+	const error = watching.events.find((event) => event.type === "RUN_ERROR");
+	check(
+		"pi 의 detail 이 없으면 기록의 오류도 정규화한다",
+		error?.message === OPENAI_TEXT,
+		JSON.stringify(error)
+	);
+	check("그 실행의 state 스냅샷에는 detail 이 없다", !watching.events.some((event) => event.snapshot?.runFailure?.detail !== undefined));
+	await watching.cancel();
+	await Promise.allSettled(background);
 }
 
 // ── A dropped subscription and a reconnect ─────────────────────────────
