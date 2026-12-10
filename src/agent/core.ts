@@ -47,7 +47,8 @@ import {
 	SUBSCRIBE_HEADERS,
 	type AcceptedRun,
 	type ThreadHistory,
-	type ThreadInfo
+	type ThreadInfo,
+	type ThreadRunFailure
 } from "./routes.ts";
 
 /** The agent choices a conversation holds, as pi's `pi.agent` stores them. */
@@ -119,6 +120,12 @@ export interface AgentConversation {
 	 * idle has nothing to mark, so this writes nothing and resolves at once.
 	 */
 	abort(): Promise<void>;
+	/**
+	 * Why the newest run ended without an answer, as pi's `pi.live.runFailure`
+	 * records it; `undefined` when it answered, or when the runtime keeps no
+	 * `pi.live` to read it from.
+	 */
+	runFailure?(): Promise<ThreadRunFailure | undefined>;
 }
 
 /** A conversation as the conversation list shows it. */
@@ -222,6 +229,22 @@ const HISTORY_MAX = 500;
  * turn can be quiet for a while (a long tool call) before its next event.
  */
 const HEARTBEAT_MS = 15_000;
+/**
+ * How far a provider's failure detail is unwrapped. The Gemini SDK's answer
+ * needs five levels — its error is a JSON string inside its own JSON, each level
+ * entered through the key that holds it — and each level costs a step for the key
+ * and one for the value under it, so this leaves slack for one more level while
+ * still bounding a payload built to recurse.
+ */
+const FAILURE_DEPTH = 16;
+/** The most of a failure message a client shows before the rest is cut. */
+const FAILURE_LIMIT = 280;
+/**
+ * The keys a provider's error puts its message under, most specific first: an
+ * `error` object (OpenAI, Anthropic, Gemini), an array of them (Cloudflare), or
+ * the message at the top.
+ */
+const FAILURE_MESSAGE_KEYS = ["error", "message", "errors", "detail"] as const;
 
 /** One agent over a runtime's conversations and thread store. */
 export class Agent {
@@ -446,18 +469,52 @@ export class Agent {
 	 * The transcript is the conversation only — the user's messages and the
 	 * assistant's answers in words (`agUiMessages`) — and `count` limits those, so a
 	 * turn that made many tool calls cannot fill the window a client reopens with.
+	 *
+	 * A run that ended without an answer leaves its reason in `pi.live`, which is
+	 * read alongside: it is the one thing about that turn the transcript does not
+	 * hold, since nothing was written in its name.
 	 */
 	async threadHistory(id: string, limit?: number): Promise<ThreadHistory | undefined> {
 		const conversation = await this.existingConversation(id);
 		if (conversation === undefined) return undefined;
 
 		const count = limit === undefined ? HISTORY_LIMIT : Math.min(Math.max(1, Math.trunc(limit)), HISTORY_MAX);
-		const history = agUiMessages(await conversation.messages());
+		const [messages, state, runFailure] = await Promise.all([
+			conversation.messages(),
+			this.options.threads.state(id),
+			this.runFailureOf(conversation)
+		]);
 		return {
 			id,
-			messages: history.slice(-count),
-			state: await this.options.threads.state(id)
+			messages: agUiMessages(messages).slice(-count),
+			state: storedState(state),
+			...(runFailure === undefined ? {} : { runFailure })
 		};
+	}
+
+	/**
+	 * Why the newest run of `conversation` ended without an answer, as pi records
+	 * it in `pi.live`; `undefined` when it answered or the runtime has no live
+	 * state to read.
+	 *
+	 * A run the user stopped is left out: the agent ends one as an answer and
+	 * keeps the text it wrote (`isStopped`), so reporting it here would put a
+	 * failure on screen for the one ending the user asked for.
+	 */
+	private async runFailureOf(conversation: AgentConversation): Promise<ThreadRunFailure | undefined> {
+		let failure: ThreadRunFailure | undefined;
+		try {
+			failure = await conversation.runFailure?.();
+		} catch {
+			// A live read that fails leaves the snapshot without it; the turn's own
+			// events are what a client follows anyway.
+			return undefined;
+		}
+		if (failure === undefined || failure.reason === "aborted") return undefined;
+		// pi records the provider's own answer, which is JSON around the sentence
+		// worth reading; the snapshot carries that sentence, not the JSON.
+		const detail = formatFailureDetail(failure.detail);
+		return detail === undefined ? { reason: failure.reason } : { reason: failure.reason, detail };
 	}
 
 	/**
@@ -631,7 +688,7 @@ export class Agent {
 		try {
 			await stream.start(run);
 			const state = await this.options.threads.state(run.threadId);
-			merged = run.state === undefined ? state : { ...state, ...run.state };
+			merged = storedState(run.state === undefined ? state : { ...state, ...run.state });
 			await stream.snapshot(merged);
 			// The transcript already holds every earlier turn's tool results. Mark
 			// them before the watch is attached, so neither the watch's first window
@@ -652,9 +709,10 @@ export class Agent {
 		} catch (error) {
 			writing = false;
 			await stream.close().catch(() => undefined);
+			const message = error instanceof Error ? error.message : String(error);
 			await stream.finish({
 				type: "RUN_ERROR",
-				message: error instanceof Error ? error.message : String(error),
+				message: formatFailureDetail(message) ?? message,
 				code: "runtime_error"
 			});
 		} finally {
@@ -706,9 +764,16 @@ export class Agent {
 			return;
 		}
 
+		// The turn is about to end without an answer, and nothing was written in its
+		// name: its reason rides in the thread's state instead, so a client reads it
+		// with the conversation rather than as a message no one sent. It stays there
+		// until a later run starts, as pi keeps it in `pi.live`.
+		const failure = await this.runFailureOf(turn.conversation);
+		if (failure !== undefined) await stream.snapshot({ ...next, runFailure: failure });
+
 		await stream.finish({
 			type: "RUN_ERROR",
-			message: failureDetail(entries) ?? settled.reason ?? "run_failed",
+			message: failure?.detail ?? formatFailureDetail(failureDetail(entries)) ?? settled.reason ?? "run_failed",
 			code: settled.reason ?? "run_failed"
 		});
 	}
@@ -762,7 +827,13 @@ export class Agent {
 			signal.addEventListener("abort", () => void finish(), { once: true });
 			try {
 				await send({ type: "MESSAGES_SNAPSHOT", messages: history?.messages ?? [] });
-				await send({ type: "STATE_SNAPSHOT", snapshot: history?.state ?? {} });
+				// The thread's state as a client opens it: its own document, plus pi's
+				// reason for a last run that ended without an answer (`runFailure`), so a
+				// conversation that failed keeps saying why after the turn's events are
+				// gone. A later run removes it, as pi removes it from `pi.live`.
+				const snapshot: Record<string, unknown> = { ...(history?.state ?? {}) };
+				if (history?.runFailure !== undefined) snapshot.runFailure = history.runFailure;
+				await send({ type: "STATE_SNAPSHOT", snapshot });
 				for (const event of subscription.replay) await send(event);
 				for (;;) {
 					const next = await subscription.next(HEARTBEAT_MS);
@@ -810,7 +881,7 @@ export class Agent {
 				...(input.whenBusy === undefined ? {} : { whenBusy: input.whenBusy }),
 				beforeSubmit: async ({ conversation }) => {
 					const state = await this.options.threads.state(input.threadId);
-					merged = input.state === undefined ? state : { ...state, ...input.state };
+					merged = storedState(input.state === undefined ? state : { ...state, ...input.state });
 					await stream.snapshot(merged);
 
 					// The transcript already holds every earlier turn's tool results. Mark
@@ -836,9 +907,10 @@ export class Agent {
 			// A client that hung up is not a run failure: there is nobody to tell.
 			if (signal.aborted) return;
 			await stream.close().catch(() => undefined);
+			const message = error instanceof Error ? error.message : String(error);
 			await stream.finish({
 				type: "RUN_ERROR",
-				message: error instanceof Error ? error.message : String(error),
+				message: formatFailureDetail(message) ?? message,
 				code: "runtime_error"
 			});
 		} finally {
@@ -1003,6 +1075,20 @@ function isStopped(settled: ConversationSettled): boolean {
 }
 
 /**
+ * The thread's state document as the agent keeps it, without `runFailure`:
+ * that key is the agent's own, read from `pi.live` into the snapshot a client
+ * is sent, and never stored. A client echoes the state it was given, so a
+ * failure it read would otherwise be written back and outlive the run that
+ * ended it.
+ */
+function storedState(state: Record<string, unknown>): Record<string, unknown> {
+	if (!("runFailure" in state)) return state;
+	const stored = { ...state };
+	delete stored.runFailure;
+	return stored;
+}
+
+/**
  * Whether `settled` has already resolved.
  *
  * The wait of a prompt that joined a running turn resolves with that turn's
@@ -1034,6 +1120,90 @@ function titleOf(text: string | undefined): string | undefined {
 	const flat = (text ?? "").replace(/\s+/g, " ").trim();
 	if (flat === "") return undefined;
 	return flat.length > TITLE_LIMIT ? flat.slice(0, TITLE_LIMIT) : flat;
+}
+
+/**
+ * `detail` as the one line a client shows for a failed run: the message a
+ * provider put inside its JSON, without the escapes, the repeated keys or the
+ * line breaks.
+ *
+ * A provider answers a failure as JSON, and the Gemini SDK puts the real error
+ * in a JSON *string* inside it — `{"error":{"message":"{\"error\":{\"code\":
+ * 429,\"message\":\"You exceeded your current quota…\"}}"}}` — so what pi
+ * records is a few parses away from the sentence worth reading. This follows
+ * `FAILURE_MESSAGE_KEYS` down through the JSON, keeps the innermost numeric
+ * `code` for a message that does not already carry it (`429: You exceeded…`),
+ * and flattens what is left to single spaces. Text that is not JSON is kept as
+ * written, and anything longer than `FAILURE_LIMIT` is cut with `…` so a banner
+ * stays short.
+ *
+ * `undefined` for a detail with nothing in it, so a caller falls through to the
+ * next source it has.
+ */
+function formatFailureDetail(detail: string | undefined): string | undefined {
+	if (detail === undefined) return undefined;
+	const unwrapped = failureMessageOf(detail, 0);
+	const message = (unwrapped?.text ?? detail).replace(/\s+/g, " ").trim();
+	if (message === "") return undefined;
+	const code = unwrapped?.code;
+	const text = code === undefined || message.includes(String(code)) ? message : `${code}: ${message}`;
+	return text.length > FAILURE_LIMIT ? `${text.slice(0, FAILURE_LIMIT - 1).trimEnd()}…` : text;
+}
+
+/**
+ * The message an error value holds and the code it came with, `depth` levels
+ * into the JSON; `undefined` when there is no message in it.
+ *
+ * A string is text, or JSON in a string — which is what a nested provider error
+ * is — and an object is read through `FAILURE_MESSAGE_KEYS`. The code kept is
+ * the innermost one: a wrapper's `code` is its own, the one inside belongs to
+ * the failure it wraps.
+ */
+function failureMessageOf(value: unknown, depth: number): { text: string; code?: number } | undefined {
+	if (depth > FAILURE_DEPTH) return undefined;
+	if (typeof value === "string") {
+		const text = value.trim();
+		if (text === "") return undefined;
+		const parsed = parseJsonValue(text);
+		return parsed === undefined ? { text } : (failureMessageOf(parsed, depth + 1) ?? { text });
+	}
+	if (Array.isArray(value)) {
+		for (const item of value) {
+			const found = failureMessageOf(item, depth + 1);
+			if (found !== undefined) return found;
+		}
+		return undefined;
+	}
+	if (typeof value !== "object" || value === null) return undefined;
+	const record = value as Record<string, unknown>;
+	const code = failureCodeOf(record);
+	for (const key of FAILURE_MESSAGE_KEYS) {
+		const found = failureMessageOf(record[key], depth + 1);
+		if (found === undefined) continue;
+		const innermost = found.code ?? code;
+		return innermost === undefined ? { text: found.text } : { text: found.text, code: innermost };
+	}
+	return undefined;
+}
+
+/** `text` as JSON, for text that starts like one; `undefined` for anything else. */
+function parseJsonValue(text: string): unknown {
+	if (!/^[[{]/.test(text)) return undefined;
+	try {
+		return JSON.parse(text);
+	} catch {
+		return undefined;
+	}
+}
+
+/** A failure's numeric status, from `code` or `status`, as a number or digits. */
+function failureCodeOf(record: Record<string, unknown>): number | undefined {
+	for (const key of ["code", "status"]) {
+		const value = record[key];
+		if (typeof value === "number" && Number.isInteger(value)) return value;
+		if (typeof value === "string" && /^[0-9]{3,5}$/.test(value)) return Number(value);
+	}
+	return undefined;
 }
 
 /** The last error pi recorded in the transcript, for an unanswered run. */

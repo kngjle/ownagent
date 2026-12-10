@@ -8,6 +8,10 @@
 //  - `Agent.subscribe`: MESSAGES_SNAPSHOT·STATE_SNAPSHOT 뒤에 실행 중인 턴을
 //    재생하고, 그 뒤의 이벤트를 이어서 준다. 중간에 끊었다가 다시 붙어도 텍스트가
 //    겹치거나 빠지지 않는다. 없는 스레드는 404 가 아니라 빈 스냅샷으로 열린다.
+//  - 답 없이 끝난 턴의 이유(`pi.live.runFailure`)는 그 턴이 남긴 것이 없으므로
+//    STATE_SNAPSHOT 의 `runFailure: { reason, detail? }` 로 온다: 대화를 열 때와,
+//    실패로 끝나는 턴의 RUN_ERROR 앞. 없으면 키 자체를 싣지 않고, 사용자가 멈춘
+//    턴(aborted)은 실패가 아니며, 스레드의 state 문서에는 남지 않는다.
 //  - 한 스레드의 두 번째 실행: 실행 중에 들어온 steer/followUp 은 watch 를 더 열지
 //    않고, 앞 턴이 끝난 뒤에 한 번씩만 이벤트를 낸다. 그 턴이 take 한 steer 는
 //    실행을 새로 시작하지 않고 로그를 비운다.
@@ -123,6 +127,10 @@ function slowDeployment() {
 	const submitted = [];
 	/** Every title the run saved, in order: `rememberTitle` writes one per turn. */
 	const titles = [];
+	/** Every state document the agent saved, in order. */
+	const saved = [];
+	/** What `pi.live.runFailure` holds: why the newest run ended without an answer. */
+	let failure;
 	let listener;
 	let finished;
 	const done = new Promise((resolve) => {
@@ -161,8 +169,10 @@ function slowDeployment() {
 			return { operationId: options?.operationId ?? "op" };
 		},
 		async wait() {
-			const text = await done;
-			return { status: "done", text };
+			return done;
+		},
+		async runFailure() {
+			return failure;
 		}
 	};
 
@@ -173,7 +183,9 @@ function slowDeployment() {
 			link: async () => undefined,
 			list: async () => ["thr-live"],
 			state: async () => ({ count: 1 }),
-			saveState: async () => undefined,
+			saveState: async (threadId, state) => {
+				saved.push({ threadId, state });
+			},
 			titles: async () => new Map(),
 			saveTitle: async (threadId, title) => {
 				titles.push({ threadId, title });
@@ -189,11 +201,33 @@ function slowDeployment() {
 		agent,
 		submitted,
 		titles,
+		saved,
 		partials: () => partialSent.length,
+		/** What pi would hold in `pi.live.runFailure` for the newest run. */
+		setFailure(reason, detail) {
+			failure = reason === undefined ? undefined : detail === undefined ? { reason } : { reason, detail };
+		},
 		/** End the turn: the final answer is in the transcript and the wait resolves. */
 		async finish(text) {
 			entries.push(entry(entries.length + 1, "assistant", text));
-			finished(text);
+			finished({ status: "done", text });
+			await tick();
+		},
+		/** End the turn without an answer, as pi does when the model fails. */
+		async fail(reason, detail) {
+			failure = detail === undefined ? { reason } : { reason, detail };
+			finished({ status: "unanswered", reason });
+			await tick();
+		},
+		/**
+		 * End the turn without an answer and with no `pi.live.runFailure` detail: the
+		 * only record of the error is the assistant entry pi wrote it to.
+		 */
+		async failAtEntry(reason, errorMessage) {
+			const message = { role: "assistant", content: [], timestamp: 99, errorMessage };
+			entries.push({ id: entries.length + 1, conversationId: 2, kind: "assistant", model: [message] });
+			failure = { reason };
+			finished({ status: "unanswered", reason });
 			await tick();
 		}
 	};
@@ -319,6 +353,242 @@ function frames(response) {
 		after.types().join(",")
 	);
 	await after.cancel();
+}
+
+// ── pi.live.runFailure: 실패한 턴의 이유 ──────────────────────────────
+//  답이 없이 끝난 턴은 기록에 아무것도 남기지 않으므로, 그 이유는 pi 의
+//  `pi.live.runFailure` 에서 읽어 STATE_SNAPSHOT 에 `runFailure` 로 싣는다.
+{
+	// A conversation whose newest run failed: opening it says why.
+	const deployment = slowDeployment();
+	deployment.setFailure("model_error", "429 Too Many Requests");
+	const opened = frames(await deployment.agent.subscribe("thr-live", new AbortController().signal));
+	await opened.until((events) => events.length >= 2);
+	const snapshot = opened.events[1];
+	check(
+		"실패한 대화를 열면 STATE_SNAPSHOT 이 그 이유를 runFailure 로 싣는다",
+		snapshot.type === "STATE_SNAPSHOT" &&
+			snapshot.snapshot.runFailure?.reason === "model_error" &&
+			snapshot.snapshot.runFailure.detail === "429 Too Many Requests",
+		JSON.stringify(snapshot)
+	);
+	check("그 이유는 스레드의 state 와 함께 온다", snapshot.snapshot.count === 1, JSON.stringify(snapshot.snapshot));
+	await opened.cancel();
+
+	const history = await deployment.agent.threadHistory("thr-live");
+	check("GET /threads/:id 도 같은 이유를 따로 준다", history?.runFailure?.reason === "model_error", JSON.stringify(history?.runFailure));
+	check("그 이유는 스레드의 state 문서에 섞이지 않는다", history?.state?.runFailure === undefined, JSON.stringify(history?.state));
+}
+{
+	// No failure: the snapshot carries no key at all, rather than a null.
+	const deployment = slowDeployment();
+	const opened = frames(await deployment.agent.subscribe("thr-live", new AbortController().signal));
+	await opened.until((events) => events.length >= 2);
+	check("실패가 없으면 runFailure 키 자체가 없다", !("runFailure" in opened.events[1].snapshot), JSON.stringify(opened.events[1].snapshot));
+	await opened.cancel();
+}
+{
+	// pi's detail is optional, and one reason is not a failure here at all.
+	const deployment = slowDeployment();
+	deployment.setFailure("no_model");
+	const first = frames(await deployment.agent.subscribe("thr-live", new AbortController().signal));
+	await first.until((events) => events.length >= 2);
+	check(
+		"pi 가 detail 을 남기지 않았으면 이유만 싣는다",
+		JSON.stringify(first.events[1].snapshot.runFailure) === JSON.stringify({ reason: "no_model" }),
+		JSON.stringify(first.events[1].snapshot.runFailure)
+	);
+	await first.cancel();
+
+	deployment.setFailure("aborted");
+	const second = frames(await deployment.agent.subscribe("thr-live", new AbortController().signal));
+	await second.until((events) => events.length >= 2);
+	check("사용자가 멈춘 턴은 실패로 싣지 않는다", !("runFailure" in second.events[1].snapshot), JSON.stringify(second.events[1].snapshot));
+	await second.cancel();
+}
+{
+	// A turn that fails while a client follows it: the reason is a state
+	// snapshot, sent before the run's own error, and never kept with the state.
+	const deployment = slowDeployment();
+	const background = [];
+	deployment.agent.acceptedRun(
+		{
+			threadId: "thr-live",
+			runId: "run-fail",
+			prompt: "시작",
+			userText: "시작",
+			state: { count: 3, runFailure: { reason: "model_error", detail: "지난 실행의 이유" } }
+		},
+		(work) => background.push(work)
+	);
+	await tick();
+	const watching = frames(await deployment.agent.subscribe("thr-live", new AbortController().signal));
+	await watching.until(
+		(events) => events.some((event) => event.type === "RUN_STARTED") && events.filter((event) => event.type === "STATE_SNAPSHOT").length >= 2
+	);
+	const opening = watching.events.filter((event) => event.type === "STATE_SNAPSHOT").at(-1);
+	check(
+		"실행이 시작할 때의 스냅샷에는 지난 실패가 없다",
+		opening !== undefined && !("runFailure" in opening.snapshot) && opening.snapshot.count === 3,
+		JSON.stringify(watching.events.filter((event) => event.type.startsWith("STATE")))
+	);
+
+	await deployment.fail("model_error", "429 Too Many Requests");
+	await watching.until((events) => events.some((event) => event.type === "RUN_ERROR"));
+	const errorAt = watching.events.findIndex((event) => event.type === "RUN_ERROR");
+	const failed = watching.events.filter((event) => event.type === "STATE_SNAPSHOT").at(-1);
+	check(
+		"실패한 턴은 RUN_ERROR 전에 runFailure 스냅샷을 낸다",
+		failed?.snapshot?.runFailure?.reason === "model_error" &&
+			failed.snapshot.runFailure.detail === "429 Too Many Requests" &&
+			watching.events.indexOf(failed) < errorAt,
+		watching.types().join(",")
+	);
+	check(
+		"그 RUN_ERROR 는 pi 가 남긴 설명을 그대로 쓴다",
+		watching.events[errorAt]?.message === "429 Too Many Requests" && watching.events[errorAt]?.code === "model_error",
+		JSON.stringify(watching.events[errorAt])
+	);
+	await watching.cancel();
+	await Promise.allSettled(background);
+	check(
+		"저장하는 state 에는 runFailure 가 남지 않는다",
+		deployment.saved.length > 0 && deployment.saved.every((row) => !("runFailure" in row.state)),
+		JSON.stringify(deployment.saved)
+	);
+}
+
+// ── 실패 설명 정규화 ──────────────────────────────────────────────
+//  프로바이더는 실패를 JSON 으로 답하고, Gemini SDK 는 그 안에 다시 JSON 문자열로
+//  진짜 오류를 넣는다. 화면에 한 줄로 보일 문장은 그 몇 겹 안쪽에 있으므로,
+//  `runFailure.detail` 과 `RUN_ERROR.message` 는 정규화한 한 줄로 나간다.
+const GEMINI_429 = JSON.stringify({
+	error: {
+		message: JSON.stringify({
+			error: {
+				code: 429,
+				message: "You exceeded your current quota,\nplease check your plan and billing details.",
+				status: "RESOURCE_EXHAUSTED"
+			}
+		})
+	}
+});
+const GEMINI_429_TEXT = "429: You exceeded your current quota, please check your plan and billing details.";
+/** The shape the brief names verbatim: the SDK's message is JSON text with `\n` escapes in it. */
+const GEMINI_LITERAL =
+	'{"error":{"message":"{\\n \\"error\\": {\\n \\"code\\": 429, \\"message\\": \\"You exceeded your current quota, please check your plan and billing details.\\"}}"}}';
+const OPENAI_JSON = JSON.stringify({
+	error: {
+		message:
+			"Incorrect API key provided: sk-abc***. You can find your API key at https://platform.openai.com/account/api-keys.",
+		type: "invalid_request_error",
+		param: null,
+		code: "invalid_api_key"
+	}
+});
+const OPENAI_TEXT =
+	"Incorrect API key provided: sk-abc***. You can find your API key at https://platform.openai.com/account/api-keys.";
+const ANTHROPIC_JSON = JSON.stringify({
+	type: "error",
+	error: {
+		type: "invalid_request_error",
+		message: "max_tokens: 8192 > 4096, which is the maximum allowed number of output tokens"
+	}
+});
+const CLOUDFLARE_JSON = JSON.stringify({
+	result: null,
+	success: false,
+	errors: [{ code: 10000, message: "Authentication error" }],
+	messages: []
+});
+const LONG_TEXT = `Model error: ${("the provider returned an unreadable answer and no more detail ".repeat(6)).trim()}`.trim();
+
+{
+	const cases = [
+		["Gemini 429 중첩 JSON 은 안쪽 메시지와 코드만", GEMINI_429, GEMINI_429_TEXT],
+		["SDK 가 준 JSON 문자열 그대로도 같은 한 줄", GEMINI_LITERAL, GEMINI_429_TEXT],
+		["OpenAI 의 error.message 만 남긴다", OPENAI_JSON, OPENAI_TEXT],
+		[
+			"Anthropic 의 type/error 래퍼를 지난다",
+			ANTHROPIC_JSON,
+			"max_tokens: 8192 > 4096, which is the maximum allowed number of output tokens"
+		],
+		["Cloudflare 의 errors[0] 을 꺼낸다", CLOUDFLARE_JSON, "10000: Authentication error"],
+		[
+			"JSON 이 아닌 설명은 그대로 둔다",
+			"AiError: you have used up your daily free quota.",
+			"AiError: you have used up your daily free quota."
+		],
+		["줄바꿈과 공백은 한 칸으로 접는다", "line one\n\n   line two\tthree", "line one line two three"],
+		["깨진 JSON 은 원문 그대로", '{ "error": ', '{ "error":']
+	];
+	for (const [name, raw, expected] of cases) {
+		const deployment = slowDeployment();
+		deployment.setFailure("model_error", raw);
+		const history = await deployment.agent.threadHistory("thr-live");
+		check(
+			`실패 설명: ${name}`,
+			history?.runFailure?.detail === expected,
+			JSON.stringify(history?.runFailure)
+		);
+	}
+}
+{
+	// Nothing in the detail, and a detail too long for a banner.
+	const blank = slowDeployment();
+	blank.setFailure("model_error", "   ");
+	check(
+		"실패 설명이 빈 문자열이면 이유만 싣는다",
+		JSON.stringify((await blank.agent.threadHistory("thr-live"))?.runFailure) === JSON.stringify({ reason: "model_error" }),
+		JSON.stringify((await blank.agent.threadHistory("thr-live"))?.runFailure)
+	);
+
+	const long = slowDeployment();
+	long.setFailure("model_error", LONG_TEXT);
+	const detail = (await long.agent.threadHistory("thr-live"))?.runFailure?.detail;
+	check("긴 설명은 280자에서 … 로 자른다", detail?.length === 280 && detail.endsWith("…"), `${detail?.length} ${detail?.slice(-12)}`);
+}
+{
+	// A turn failing while a client follows it: the RUN_ERROR says the same one line.
+	const deployment = slowDeployment();
+	const background = [];
+	deployment.agent.acceptedRun({ threadId: "thr-live", runId: "run-format", prompt: "시작" }, (work) =>
+		background.push(work)
+	);
+	await tick();
+	const watching = frames(await deployment.agent.subscribe("thr-live", new AbortController().signal));
+	await watching.until((events) => events.some((event) => event.type === "RUN_STARTED"));
+	await deployment.fail("model_error", GEMINI_429);
+	await watching.until((events) => events.some((event) => event.type === "RUN_ERROR"));
+	const error = watching.events.find((event) => event.type === "RUN_ERROR");
+	const failed = watching.events.filter((event) => event.type === "STATE_SNAPSHOT").at(-1);
+	check("RUN_ERROR 메시지도 정규화한다", error?.message === GEMINI_429_TEXT, JSON.stringify(error));
+	check("스냅샷의 detail 도 같은 한 줄이다", failed?.snapshot?.runFailure?.detail === GEMINI_429_TEXT, JSON.stringify(failed?.snapshot));
+	await watching.cancel();
+	await Promise.allSettled(background);
+}
+{
+	// pi left no detail: the RUN_ERROR falls back to the transcript's entry, which
+	// is JSON of the same kind.
+	const deployment = slowDeployment();
+	const background = [];
+	deployment.agent.acceptedRun({ threadId: "thr-live", runId: "run-entry", prompt: "시작" }, (work) =>
+		background.push(work)
+	);
+	await tick();
+	const watching = frames(await deployment.agent.subscribe("thr-live", new AbortController().signal));
+	await watching.until((events) => events.some((event) => event.type === "RUN_STARTED"));
+	await deployment.failAtEntry("model_error", OPENAI_JSON);
+	await watching.until((events) => events.some((event) => event.type === "RUN_ERROR"));
+	const error = watching.events.find((event) => event.type === "RUN_ERROR");
+	check(
+		"pi 의 detail 이 없으면 기록의 오류도 정규화한다",
+		error?.message === OPENAI_TEXT,
+		JSON.stringify(error)
+	);
+	check("그 실행의 state 스냅샷에는 detail 이 없다", !watching.events.some((event) => event.snapshot?.runFailure?.detail !== undefined));
+	await watching.cancel();
+	await Promise.allSettled(background);
 }
 
 // ── A dropped subscription and a reconnect ─────────────────────────────

@@ -10,6 +10,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
 	createRegistry,
 	Harness,
+	LiveDoc,
 	type AgentChange,
 	type Conversation,
 	type ConversationId,
@@ -46,7 +47,7 @@ import { PROVIDER_IDS } from "../agent/models.ts";
 import { ModelCatalog } from "../agent/registry.ts";
 import { ModelSettings, SqlSettingsStore, type ProviderChange, type SettingsView } from "../agent/settings.ts";
 import { exportSnapshot, importSnapshot, type ImportResult, type Snapshot } from "../agent/ownership.ts";
-import { CORS, handle, type AcceptedRun, type AgentApi, type OwnershipApi, type ThreadHistory, type ThreadInfo } from "../agent/routes.ts";
+import { CORS, handle, type AcceptedRun, type AgentApi, type OwnershipApi, type ThreadHistory, type ThreadInfo, type ThreadRunFailure } from "../agent/routes.ts";
 
 export interface Env {
 	/** Workers AI binding: the models run on it, so no API key is needed. */
@@ -573,6 +574,19 @@ class HarnessConversation implements AgentConversation {
 	 */
 	async abort(): Promise<void> {
 		await this.piSession().abort();
+	}
+
+	/**
+	 * Why the newest run ended without an answer: pi records it in `pi.live` in
+	 * the commit that ends the run, which is the one reason a client needs and
+	 * the transcript cannot hold.
+	 */
+	async runFailure(): Promise<ThreadRunFailure | undefined> {
+		const pi = await this.harness.pi();
+		const live = await pi.snapshot(LiveDoc, conversationId(this.id), BACKGROUND_CONTEXT);
+		const failure = live?.runFailure;
+		if (failure === undefined) return undefined;
+		return failure.detail === undefined ? { reason: failure.reason } : { reason: failure.reason, detail: failure.detail };
 	}
 }
 
