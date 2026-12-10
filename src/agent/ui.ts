@@ -44,12 +44,12 @@
  * A run that ends without an answer leaves nothing in the transcript, so the
  * agent sends pi's reason in the thread's state instead (`runFailure`, which
  * carries the reason and whatever pi recorded with it). The page marks the
- * last user message with a small red `!` outside the bubble's lower left, so
- * the right-aligned line stays as it is; hovering it on a desktop, or tapping
- * it on a phone, opens the reason and its detail in a tooltip that a tap
- * outside closes. It goes as soon as a run starts, or when a snapshot arrives
- * without it, and a failure the agent could not name gets the same badge out
- * of the turn's own error.
+ * last user message with a small red `!` outside the bubble's left edge and
+ * centered on its height, so the right-aligned line stays as it is; hovering
+ * it on a desktop, or tapping it on a phone, opens the reason and its detail
+ * in a tooltip that a tap outside closes. It goes as soon as a run starts, or
+ * when a snapshot arrives without it, and a failure the agent could not name
+ * gets the same badge out of the turn's own error.
  *
  * It reads the whole AG-UI 1.0 event set: each family is applied as it arrives —
  * the thinking process into a collapsible `Thinking` block, the answer into the
@@ -166,14 +166,14 @@ button{font:inherit;color:inherit}
 
 /* ── Turns ───────────────────────────────────────────────────────────── */
 .turn{display:flex;flex-direction:column;min-width:0}
-.turn.user{align-items:flex-end;flex-direction:row;justify-content:flex-end;gap:7px}
+.turn.user{align-items:center;flex-direction:row;justify-content:flex-end;gap:7px}
 .bubble{max-width:82%;background:var(--bubble);padding:10px 16px;border-radius:20px;
  white-space:pre-wrap;word-break:break-word;font-size:15px}
-/* Why the last run ended without an answer: a small red exclamation dot under
-   the left of the last user bubble, outside it so the right-aligned line is
-   untouched. It opens pi's reason in a tooltip on hover, and on a tap on a
-   phone. */
-.run-badge{order:-1;flex:none;width:17px;height:17px;margin-bottom:5px;padding:0;
+/* Why the last run ended without an answer: a small red exclamation dot
+   centered on the left of the last user bubble, outside it so the
+   right-aligned line is untouched. It opens pi's reason in a tooltip on hover,
+   and on a tap on a phone. */
+.run-badge{order:-1;flex:none;width:17px;height:17px;padding:0;
  border:0;border-radius:50%;background:var(--err);color:var(--bg);font:700 11px/1 var(--mono);
  display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
 .run-badge[hidden]{display:none}
@@ -1049,11 +1049,12 @@ function mergeState(ev){
 /* pi's reason for a run that ended without an answer: state.runFailure, which
    the agent sends with the transcript a conversation is opened with and at the
    end of a run that failed. The last user message carries it as a small red
-   exclamation dot at the bubble's lower left — hovered on a desktop, tapped on
-   a phone — whose tooltip holds the reason and its detail as they are. It stays
-   until a run starts or a snapshot arrives without it, and the turn says
-   nothing twice: a reason in the state speaks through the badge, and only a
-   failure the agent could not name gets one from the turn's own error. */
+   exclamation dot at the bubble's left edge, centered on its height — hovered
+   on a desktop, tapped on a phone — whose tooltip holds the reason and its
+   detail as they are. It stays until a run starts or a snapshot arrives
+   without it, and the turn says nothing twice: a reason in the state speaks
+   through the badge, and only a failure the agent could not name gets one from
+   the turn's own error. */
 var lastUserTurn=null,failBadge=null,failText="",failPinned=false,failLine=null;
 /* The reason and its detail as pi wrote them, joined by a middle dot, or
    whichever of the two there is when only one came. */

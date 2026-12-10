@@ -24,7 +24,7 @@
 //    usage 가 없어도 시간은 남긴다. 도구 상자는 `tool calling <이름>` 이고, 결과 뒤에는
 //    `tool <이름> <시간>` 으로 바뀐다.
 //  - 답 없이 끝난 실행의 이유는 STATE_SNAPSHOT 의 `runFailure` 로 온다. 마지막 사용자
-//    말풍선의 왼쪽 아래에 작은 빨간 `!` 배지로 붙고, hover(데스크톱)·tap(모바일)에
+//    말풍선 왼쪽에 세로 가운데로 작은 빨간 `!` 배지가 붙고, hover(데스크톱)·tap(모바일)에
 //    `reason · detail` 을 그대로 보여 주는 툴팁이 뜨며 바깥을 탭하면 닫힌다. RUN_STARTED·
 //    runFailure 없는 스냅샷·다른 대화로 옮기면 사라진다. 그 이유가 이미 배지에 있으면
 //    턴은 오류를 다시 적지 않고, 이유가 없는 실패(에이전트가 스스로 던진 것)도 같은
@@ -1567,14 +1567,14 @@ check("설정 안내의 링크는 모델 시트를 추가 폼과 함께 연다",
 
 // ── 실패한 실행의 이유: STATE_SNAPSHOT 의 runFailure ─────────────────────
 //  답 없이 끝난 실행은 기록에 남는 것이 없으므로, 그 이유는 스레드의 state 와
-//  함께 STATE_SNAPSHOT 의 runFailure 로 온다. 마지막 사용자 말풍선의 왼쪽
-//  바깥 아래에 작은 빨간 `!` 배지로 붙고, hover(데스크톱)·tap(모바일)에
+//  함께 STATE_SNAPSHOT 의 runFailure 로 온다. 마지막 사용자 말풍선의 왼쪽 바깥에,
+//  말풍선 높이에 세로로 가운데 맞춘 작은 빨간 `!` 배지로 붙고, hover(데스크톱)·tap(모바일)에
 //  `reason · detail` 을 그대로 보여 주는 툴팁이 뜨며, 바깥을 탭하면 닫힌다.
 //  새 실행이 시작되거나 이유 없는 스냅샷이 오면 사라진다.
 const failureTip = element("run-failure-tip");
 /** The last user turn drawn in the column. */
 const lastUserTurn = () => [...column.children].reverse().find((node) => node.className === "turn user");
-/** The failure badge under the last user message, when the page drew one. */
+/** The failure badge beside the last user message, when the page drew one. */
 const failureBadge = () => lastUserTurn()?.children.find((child) => child.classList.contains("run-badge")) ?? null;
 const badgeShown = () => {
 	const badge = failureBadge();
@@ -1591,9 +1591,11 @@ check(
 	tipMarkup
 );
 check(
-	"배지는 말풍선 왼쪽 바깥에 앉고 툴팁은 화면 폭 안에 고정된다",
-	/\.turn\.user\{[^}]*flex-direction:row[^}]*justify-content:flex-end/.test(html) &&
+	"배지는 말풍선 왼쪽에 세로 가운데로 앉고 툴팁은 화면 폭 안에 고정된다",
+	/\.turn\.user\{[^}]*align-items:center/.test(html) &&
+		/\.turn\.user\{[^}]*flex-direction:row[^}]*justify-content:flex-end/.test(html) &&
 		/\.run-badge\{[^}]*order:-1[^}]*border-radius:50%/.test(html) &&
+		!/\.run-badge\{[^}]*margin-(top|bottom)/.test(html) &&
 		/\.run-badge\[hidden\]\{display:none\}/.test(html) &&
 		/\.run-tip\{[^}]*position:fixed[^}]*max-width:min\(340px,calc\(100vw - 16px\)\)/.test(html),
 	"배지·툴팁 CSS 가 다르다"
@@ -1603,7 +1605,7 @@ check("처음에는 실패 배지가 없다", !badgeShown() && !tipShown(), JSON
 live.push({ type: "STATE_SNAPSHOT", snapshot: { count: 2, runFailure: { reason: "model_error", detail: "429 Too Many Requests" } } });
 await flush();
 check(
-	"runFailure 가 오면 마지막 사용자 말풍선 왼쪽 아래에 ! 배지가 붙는다",
+	"runFailure 가 오면 마지막 사용자 말풍선 왼쪽, 세로 가운데에 ! 배지가 붙는다",
 	badgeShown() && failureBadge().textContent === "!",
 	JSON.stringify({ shown: badgeShown(), text: failureBadge()?.textContent })
 );
