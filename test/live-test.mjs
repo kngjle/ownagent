@@ -9,9 +9,10 @@
 //    재생하고, 그 뒤의 이벤트를 이어서 준다. 중간에 끊었다가 다시 붙어도 텍스트가
 //    겹치거나 빠지지 않는다. 없는 스레드는 404 가 아니라 빈 스냅샷으로 열린다.
 //  - 답 없이 끝난 턴의 이유(`pi.live.runFailure`)는 그 턴이 남긴 것이 없으므로
-//    STATE_SNAPSHOT 의 `runFailure: { reason, detail? }` 로 온다: 대화를 열 때와,
-//    실패로 끝나는 턴의 RUN_ERROR 앞. 없으면 키 자체를 싣지 않고, 사용자가 멈춘
-//    턴(aborted)은 실패가 아니며, 스레드의 state 문서에는 남지 않는다.
+//    스레드의 state 로 온다: STATE_SNAPSHOT 의 `state.runFailure: { reason, detail? }`
+//    (대화를 열 때와, 실패로 끝나는 턴의 RUN_ERROR 앞)이고, `GET /threads/:id` 의
+//    JSON 도 같은 state 문서를 준다. 없으면 키 자체를 싣지 않고, 사용자가 멈춘
+//    턴(aborted)은 실패가 아니며, 저장하는 state 문서에는 남지 않는다.
 //  - 한 스레드의 두 번째 실행: 실행 중에 들어온 steer/followUp 은 watch 를 더 열지
 //    않고, 앞 턴이 끝난 뒤에 한 번씩만 이벤트를 낸다. 그 턴이 take 한 steer 는
 //    실행을 새로 시작하지 않고 로그를 비운다.
@@ -359,7 +360,8 @@ function frames(response) {
 //  답이 없이 끝난 턴은 기록에 아무것도 남기지 않으므로, 그 이유는 pi 의
 //  `pi.live.runFailure` 에서 읽어 STATE_SNAPSHOT 에 `runFailure` 로 싣는다.
 {
-	// A conversation whose newest run failed: opening it says why.
+	// A conversation whose newest run failed: opening it says why, in the state
+	// document — the same one the SSE snapshot carries.
 	const deployment = slowDeployment();
 	deployment.setFailure("model_error", "429 Too Many Requests");
 	const opened = frames(await deployment.agent.subscribe("thr-live", new AbortController().signal));
@@ -376,8 +378,21 @@ function frames(response) {
 	await opened.cancel();
 
 	const history = await deployment.agent.threadHistory("thr-live");
-	check("GET /threads/:id 도 같은 이유를 따로 준다", history?.runFailure?.reason === "model_error", JSON.stringify(history?.runFailure));
-	check("그 이유는 스레드의 state 문서에 섞이지 않는다", history?.state?.runFailure === undefined, JSON.stringify(history?.state));
+	check(
+		"GET /threads/:id 도 같은 이유를 state 안에 싣는다",
+		history?.state?.runFailure?.reason === "model_error" && history.state.runFailure.detail === "429 Too Many Requests",
+		JSON.stringify(history?.state)
+	);
+	check(
+		"그 이유를 top-level 로 따로 주지 않는다",
+		history !== undefined && !("runFailure" in history),
+		JSON.stringify(history)
+	);
+	check(
+		"JSON 이 주는 state 는 STATE_SNAPSHOT 의 snapshot 과 같은 문서다",
+		JSON.stringify(history?.state) === JSON.stringify(snapshot.snapshot),
+		`${JSON.stringify(history?.state)} / ${JSON.stringify(snapshot.snapshot)}`
+	);
 }
 {
 	// No failure: the snapshot carries no key at all, rather than a null.
@@ -386,6 +401,12 @@ function frames(response) {
 	await opened.until((events) => events.length >= 2);
 	check("실패가 없으면 runFailure 키 자체가 없다", !("runFailure" in opened.events[1].snapshot), JSON.stringify(opened.events[1].snapshot));
 	await opened.cancel();
+	const history = await deployment.agent.threadHistory("thr-live");
+	check(
+		"실패가 없는 스레드의 state 에도 runFailure 키가 없다",
+		history !== undefined && !("runFailure" in history.state) && history.state.count === 1,
+		JSON.stringify(history?.state)
+	);
 }
 {
 	// pi's detail is optional, and one reason is not a failure here at all.
@@ -528,8 +549,8 @@ const LONG_TEXT = `Model error: ${("the provider returned an unreadable answer a
 		const history = await deployment.agent.threadHistory("thr-live");
 		check(
 			`실패 설명: ${name}`,
-			history?.runFailure?.detail === expected,
-			JSON.stringify(history?.runFailure)
+			history?.state?.runFailure?.detail === expected,
+			JSON.stringify(history?.state?.runFailure)
 		);
 	}
 }
@@ -539,13 +560,13 @@ const LONG_TEXT = `Model error: ${("the provider returned an unreadable answer a
 	blank.setFailure("model_error", "   ");
 	check(
 		"실패 설명이 빈 문자열이면 이유만 싣는다",
-		JSON.stringify((await blank.agent.threadHistory("thr-live"))?.runFailure) === JSON.stringify({ reason: "model_error" }),
-		JSON.stringify((await blank.agent.threadHistory("thr-live"))?.runFailure)
+		JSON.stringify((await blank.agent.threadHistory("thr-live"))?.state?.runFailure) === JSON.stringify({ reason: "model_error" }),
+		JSON.stringify((await blank.agent.threadHistory("thr-live"))?.state?.runFailure)
 	);
 
 	const long = slowDeployment();
 	long.setFailure("model_error", LONG_TEXT);
-	const detail = (await long.agent.threadHistory("thr-live"))?.runFailure?.detail;
+	const detail = (await long.agent.threadHistory("thr-live"))?.state?.runFailure?.detail;
 	check("긴 설명은 280자에서 … 로 자른다", detail?.length === 280 && detail.endsWith("…"), `${detail?.length} ${detail?.slice(-12)}`);
 }
 {
