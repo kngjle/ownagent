@@ -296,7 +296,7 @@ no model to answer with until its owner saves a key in the model sheet.
 | `POST /settings/model` | Choose the default model (`{ model }`) — listed or a custom id |
 | `POST /run` | One AG-UI 1.0 run: `threadId`, `runId`, `messages` in; SSE events out (with `Accept: application/json`, `202 { threadId, runId, operationId }` and the run continues in the background) |
 | `GET /threads` | Recent threads (conversations), oldest first, each by the `threadId` a run was made on and named by its first prompt — read from the thread store, never from a transcript |
-| `GET /threads/:id` | One conversation's transcript and state — the newest 50 messages you and the agent wrote (tool calls and their results stay with the live turn), or `?limit=` up to 500, and `runFailure` when the last run ended without an answer. With `Accept: text/event-stream`: a `MESSAGES_SNAPSHOT` and `STATE_SNAPSHOT` of the stored thread, then every event of a run on it, live |
+| `GET /threads/:id` | One conversation's transcript and state — the newest 50 messages you and the agent wrote (tool calls and their results stay with the live turn), or `?limit=` up to 500, and a `state` that carries `runFailure` when the last run ended without an answer. With `Accept: text/event-stream`: a `MESSAGES_SNAPSHOT` and `STATE_SNAPSHOT` of the stored thread (the same transcript and state document), then every event of a run on it, live |
 | `POST /threads/:id/abort` | Stop the turn that thread is running (`{ aborted: true }` once it has ended; `404` for a thread with no conversation) |
 | `GET /_export` | The agent's whole state as one JSON snapshot |
 | `POST /_import` | Restore a snapshot (records already present are skipped; extension switches and settings are re-applied) |
@@ -337,10 +337,12 @@ the transcript, and the event stream closes it with `RUN_FINISHED` rather than `
 answers once the conversation is idle, so a `POST /run` sent after it starts a turn of its own.
 
 A run that ends without an answer writes nothing a client could read, so the reason pi records for it
-(`pi.live.runFailure`) rides in the thread's state instead: a `STATE_SNAPSHOT` with `runFailure:
-{ reason, detail? }` before the run's `RUN_ERROR`, and the same key in the `STATE_SNAPSHOT` a thread
-opens with, for as long as the newest run is the failed one. A later run removes it. A turn you
-stopped is not one of these: it closes as `RUN_FINISHED`, keeping the text it wrote.
+(`pi.live.runFailure`) rides in the thread's state instead, as `state.runFailure: { reason, detail? }`:
+in a `STATE_SNAPSHOT` before the run's `RUN_ERROR`, in the `STATE_SNAPSHOT` a thread opens with, and
+in the `state` that `GET /threads/:id` answers with as JSON — one document either way — for as long as
+the newest run is the failed one. A later run removes it, and the agent never saves that key, so a
+client that echoes the state it read back into a run does not keep a failure alive. A turn you stopped
+is not one of these: it closes as `RUN_FINISHED`, keeping the text it wrote.
 
 On Cloud Run with request-based billing the CPU is throttled once the `202` has gone out, so a long
 background turn can stall between events: run the service with CPU always allocated

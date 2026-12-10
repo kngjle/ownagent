@@ -472,7 +472,10 @@ export class Agent {
 	 *
 	 * A run that ended without an answer leaves its reason in `pi.live`, which is
 	 * read alongside: it is the one thing about that turn the transcript does not
-	 * hold, since nothing was written in its name.
+	 * hold, since nothing was written in its name. It rides in the returned
+	 * `state` as `runFailure`, exactly as the `STATE_SNAPSHOT` a subscriber opens
+	 * with carries it, so a client reads one document whether it opens the thread
+	 * or follows it. `storedState` keeps the saved state free of it.
 	 */
 	async threadHistory(id: string, limit?: number): Promise<ThreadHistory | undefined> {
 		const conversation = await this.existingConversation(id);
@@ -484,11 +487,11 @@ export class Agent {
 			this.options.threads.state(id),
 			this.runFailureOf(conversation)
 		]);
+		const stored = storedState(state);
 		return {
 			id,
 			messages: agUiMessages(messages).slice(-count),
-			state: storedState(state),
-			...(runFailure === undefined ? {} : { runFailure })
+			state: runFailure === undefined ? stored : { ...stored, runFailure }
 		};
 	}
 
@@ -827,12 +830,12 @@ export class Agent {
 			signal.addEventListener("abort", () => void finish(), { once: true });
 			try {
 				await send({ type: "MESSAGES_SNAPSHOT", messages: history?.messages ?? [] });
-				// The thread's state as a client opens it: its own document, plus pi's
-				// reason for a last run that ended without an answer (`runFailure`), so a
-				// conversation that failed keeps saying why after the turn's events are
-				// gone. A later run removes it, as pi removes it from `pi.live`.
+				// The thread's state as a client opens it: the document `GET /threads/:id`
+				// answers with, which already holds pi's reason for a last run that ended
+				// without an answer (`runFailure`), so a conversation that failed keeps
+				// saying why after the turn's events are gone. A later run removes it, as
+				// pi removes it from `pi.live`.
 				const snapshot: Record<string, unknown> = { ...(history?.state ?? {}) };
-				if (history?.runFailure !== undefined) snapshot.runFailure = history.runFailure;
 				await send({ type: "STATE_SNAPSHOT", snapshot });
 				for (const event of subscription.replay) await send(event);
 				for (;;) {

@@ -601,6 +601,32 @@ check(
 );
 check("history: no ?limit means the agent's default", historyRequests.at(-1).limit === undefined, JSON.stringify(historyRequests.at(-1)));
 
+// A failed run's reason rides in the thread's `state`, the same document the
+// `STATE_SNAPSHOT` a subscriber opens with carries: the route hands it on there,
+// with no separate top-level key to keep in step.
+const failedReason = { reason: "model_error", detail: "429 Too Many Requests" };
+const failedAgent = {
+	...agent,
+	threadHistory: async (id) =>
+		id === "2" ? { id, messages: [{ id: "m-1-0", role: "user", content: "hi" }], state: { count: 1, runFailure: failedReason } } : undefined
+};
+const failedHistory = await handle(
+	new Request("https://a/threads/2", { headers: { ...auth, Accept: "application/json" } }),
+	env,
+	failedAgent,
+	ownership
+);
+const failedBody = await failedHistory.json();
+check(
+	"history: JSON 은 실패 이유를 state 안에 준다",
+	failedHistory.ok &&
+		failedBody.state.runFailure.reason === "model_error" &&
+		failedBody.state.runFailure.detail === "429 Too Many Requests" &&
+		failedBody.state.count === 1,
+	JSON.stringify(failedBody)
+);
+check("history: state 밖에 runFailure 를 따로 두지 않는다", !("runFailure" in failedBody), JSON.stringify(failedBody));
+
 const historyLimit = await handle(
 	new Request("https://a/threads/2?limit=5", { headers: auth }),
 	env,

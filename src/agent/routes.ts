@@ -63,13 +63,14 @@ export interface ThreadHistory {
 	/** A conversation id from `GET /threads`, or a thread id a run was mapped to. */
 	id: string;
 	messages: AgUiMessage[];
-	state: Record<string, unknown>;
 	/**
-	 * Why the newest run ended without an answer, when it did; absent once a run
-	 * answers. An `Accept: text/event-stream` client reads it in the
-	 * `STATE_SNAPSHOT` the subscription opens with, as `snapshot.runFailure`.
+	 * The thread's state document, carrying `runFailure` — why the newest run ended
+	 * without an answer — when there is one: the same document an
+	 * `Accept: text/event-stream` client reads as `STATE_SNAPSHOT.snapshot`. The
+	 * agent reads that key from `pi.live` and never saves it, so a client echoing
+	 * the state back does not keep a failure alive.
 	 */
-	runFailure?: ThreadRunFailure;
+	state: Record<string, unknown>;
 }
 
 /**
