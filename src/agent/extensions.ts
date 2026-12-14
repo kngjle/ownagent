@@ -22,9 +22,10 @@
  * `GET /extensions` answers both kinds — the bundled packages here and the
  * remote MCP servers in `mcp.ts` — as one list, which is what the UI draws.
  *
- * An `ownagent` extension may also ask for settings (`config`) and bring its
- * own HTTP routes (`fetch`, answered under `/ext/<name>`); a plain pi-durable
- * `Extension` brings neither and works as it always did.
+ * An `ownagent` extension may also ask for settings (`config`), be told them
+ * through `onConfig` when they change, and bring its own HTTP routes (`fetch`,
+ * answered under `/ext/<name>`); a plain pi-durable `Extension` brings none of
+ * these and works as it always did.
  */
 import type { Extension, Registry } from "@earendil-works/pi-durable";
 import type { McpServerState, McpState } from "./mcp.ts";
@@ -77,13 +78,28 @@ export interface ExtensionHttpContext {
 
 /**
  * A bundled extension as `ownagent` carries it: pi-durable's `Extension`, and —
- * both optional — the settings its owner fills in and the HTTP routes under
- * `/ext/<name>`. A plain `Extension` (such as `pi-durable-sprites`) is one of
- * these already, with neither.
+ * all optional — the settings its owner fills in, a hook that hands them over,
+ * and the HTTP routes under `/ext/<name>`. A plain `Extension` (such as
+ * `pi-durable-sprites`) is one of these already, with none of them.
  */
 export interface OwnExtension extends Extension {
 	/** The settings the Extensions drawer asks for. */
 	readonly config?: readonly ExtensionConfigField[];
+	/**
+	 * Be told this extension's saved settings. `ctx.config` reaches a `fetch`
+	 * handler only, so this is how its tools learn them: the agent calls it when
+	 * the extension's tools are installed (a start-up restore, or its switch
+	 * turned on) and again after the owner saves settings while it is on. The
+	 * argument is what `fetch` would get as `ctx.config` — the declared settings,
+	 * secrets included — and a start with nothing saved yet passes them empty.
+	 * The agent awaits it before that install is done, so tools it offers at
+	 * start-up already have the settings.
+	 *
+	 * A hook that throws is logged and does not stop the other extensions from
+	 * loading or the owner from saving. An extension that reads its settings from
+	 * `fetch` alone needs none of this.
+	 */
+	onConfig?: (config: Readonly<Record<string, string>>) => void | Promise<void>;
 	/**
 	 * Answer a request under `/ext/<name>`. The request arrives as it was sent
 	 * (URL, headers and body untouched), because a webhook's signature is over
@@ -365,6 +381,10 @@ export class PackageExtensions {
 	 * `--ext` extension with no row yet is new in this build, so it starts on and
 	 * gets its row here; a built-in starts off and keeps a row only once someone
 	 * switches it on. One switched off stays off across restarts.
+	 *
+	 * An extension that ends up installed is handed its saved settings through
+	 * `onConfig`, which is where a moved agent's settings arrive too: `/_import`
+	 * writes the rows and the runtime calls this after it.
 	 */
 	async restore(): Promise<void> {
 		const rows = new Map((await this.store.list()).map((row) => [row.name, row]));
@@ -378,10 +398,13 @@ export class PackageExtensions {
 				}
 				await this.store.put({ name, enabled: 1, config: extensionConfigText(undefined), updated_at: Date.now() });
 				this.registry.install(entry.extension);
+				await this.notifyConfig(entry.extension);
 				continue;
 			}
-			if (row.enabled === 1) this.registry.install(entry.extension);
-			else this.registry.uninstall(entry.extension);
+			if (row.enabled === 1) {
+				this.registry.install(entry.extension);
+				await this.notifyConfig(entry.extension);
+			} else this.registry.uninstall(entry.extension);
 		}
 	}
 
@@ -433,6 +456,10 @@ export class PackageExtensions {
 	 * Save the settings the owner filled in. Only the keys the extension declares
 	 * are accepted; a key left out of `patch` keeps its saved value, so a form
 	 * that shows a secret as empty does not clear it by being saved.
+	 *
+	 * An extension that is on is told the saved settings at once (`onConfig`); one
+	 * that is off hears them when its switch goes back on, so nothing reads a
+	 * setting the owner changed while its tools were away.
 	 */
 	async setConfig(name: string, patch: Readonly<Record<string, string>>): Promise<PackageExtensionInfo[]> {
 		const extension = this.require(name);
@@ -454,6 +481,7 @@ export class PackageExtensions {
 			config: extensionConfigText(stored),
 			updated_at: Date.now()
 		});
+		if (await this.enabled(name)) await this.notifyConfig(extension);
 		return this.state();
 	}
 
@@ -467,9 +495,30 @@ export class PackageExtensions {
 			config: extensionConfigText(parseExtensionConfig(row?.config)),
 			updated_at: Date.now()
 		});
-		if (enabled) this.registry.install(extension);
-		else this.registry.uninstall(extension);
+		if (enabled) {
+			this.registry.install(extension);
+			await this.notifyConfig(extension);
+		} else this.registry.uninstall(extension);
 		return this.state();
+	}
+
+	/**
+	 * Hand one extension its saved settings through `onConfig`, the same settings
+	 * its `fetch` reads as `ctx.config`.
+	 *
+	 * A hook that throws is logged rather than raised: one extension's bad setting
+	 * must not keep the others from loading at start-up, or take back a save the
+	 * owner already made (the row holds the value either way, and the next install
+	 * hands it over again).
+	 */
+	private async notifyConfig(extension: OwnExtension): Promise<void> {
+		const hook = extension.onConfig;
+		if (hook === undefined) return;
+		try {
+			await hook(await this.config(extension.name));
+		} catch (error) {
+			console.error(`package extension ${JSON.stringify(extension.name)} rejected its settings:`, error);
+		}
 	}
 
 	private require(name: string): OwnExtension {
