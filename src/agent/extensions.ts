@@ -96,7 +96,9 @@ export interface OwnExtension extends Extension {
 	 * extension's tools on the model's list, so a turn that starts while that
 	 * runs never reaches a tool whose keys or clients are still unset — the
 	 * install waits for the hook whether it comes from a start-up restore or a
-	 * switch turned on.
+	 * switch turned on. A save while the extension is on is gated the same way:
+	 * the tools are uninstalled for the length of the hook and installed again
+	 * once it settles.
 	 *
 	 * A hook that throws is logged and does not stop the other extensions from
 	 * loading or the owner from saving. An extension that reads its settings from
@@ -465,6 +467,13 @@ export class PackageExtensions {
 	 * An extension that is on is told the saved settings at once (`onConfig`); one
 	 * that is off hears them when its switch goes back on, so nothing reads a
 	 * setting the owner changed while its tools were away.
+	 *
+	 * Telling an extension that is on takes its tools down for the length of the
+	 * hook: they are uninstalled before `onConfig` is called and installed again
+	 * after it settles, so a turn running while the hook rebuilds a client or a
+	 * key cannot call a tool against the old settings or a half-built one. The row
+	 * is already written, so the switch reads on throughout, and a hook that
+	 * throws is logged like everywhere else — the tools come back either way.
 	 */
 	async setConfig(name: string, patch: Readonly<Record<string, string>>): Promise<PackageExtensionInfo[]> {
 		const extension = this.require(name);
@@ -486,7 +495,14 @@ export class PackageExtensions {
 			config: extensionConfigText(stored),
 			updated_at: Date.now()
 		});
-		if (await this.enabled(name)) await this.notifyConfig(extension);
+		if (await this.enabled(name)) {
+			this.registry.uninstall(extension);
+			try {
+				await this.notifyConfig(extension);
+			} finally {
+				this.registry.install(extension);
+			}
+		}
 		return this.state();
 	}
 
@@ -517,8 +533,10 @@ export class PackageExtensions {
 	 * Hand one extension its saved settings through `onConfig`, the same settings
 	 * its `fetch` reads as `ctx.config`.
 	 *
-	 * Every path that installs an extension's tools (`restore()`, `toggle()`) awaits
-	 * this first, so the tools become visible only once the hook has settled.
+	 * Every path that installs an extension's tools awaits this first, so the tools
+	 * become visible only once the hook has settled: `restore()` and `toggle()`,
+	 * and `setConfig()` on an extension that is on, which takes the tools down
+	 * around the hook and puts them back after it.
 	 *
 	 * A hook that throws is logged rather than raised: one extension's bad setting
 	 * must not keep the others from loading at start-up, or take back a save the
