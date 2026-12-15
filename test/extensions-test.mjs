@@ -2,6 +2,12 @@
 // 통합 Extensions(패키지 + MCP) 시험:
 //   node test/extensions-test.mjs
 //  - PackageExtensions: 처음 실린 확장은 켜진 채 설치되고, 토글은 저장되어 재시작 뒤에도 남는다.
+//  - onConfig: 설치·토글·설정 저장 때 확장의 도구들도 저장된 설정을 받고, 꺼진 동안에는 받지 않는다.
+//  - onConfig 순서: 동기 훅은 도구를 올리기 직전에 불리고, 설치가 곧바로 이어진다.
+//  - onConfig 동기 계약: 프라미스/thenable 을 돌려주는 훅은 로그로 거부되고, 도구 설치·설정
+//    저장은 그대로 진행되며, 늦은 실패도 unhandled rejection 이 되지 않는다(타입은 test/types).
+//  - onConfig 격리: 돌려준 값의 `then` 을 읽다 던지는 getter 도 훅 실패와 같게 로그만 남기고
+//    시작·토글·저장을 그대로 마친다.
 //  - GET /extensions: 패키지 확장과 MCP 서버가 `kind` 로 구분된 한 목록으로 온다.
 //  - /_export → /_import: 확장 스위치가 스냅샷을 따라 옮겨진다(이미 있으면 건너뛴다).
 //  - CLI --ext: 두 번 주면 배열이고, 생성한 엔트리가 확장을 런타임에 넘긴다(그리고 specifier 도 남긴다).
@@ -306,6 +312,435 @@ function installed(registry) {
 
 	const cleared = (await extensions.setConfig("hello", { apiKey: "" })).find((one) => one.name === "hello");
 	check("빈 값을 보내면 비밀값을 지운다", cleared.secrets.length === 0 && (await extensions.config("hello")).apiKey === "", JSON.stringify(cleared.secrets));
+}
+
+// ── onConfig: 도구 쪽도 저장된 설정을 받는다 ────────────────────────────
+{
+	/** An `ownagent` extension that keeps what `onConfig` last handed it. */
+	const withHook = (name, calls) => ({
+		...settingsExtension(name),
+		onConfig: (config) => {
+			calls.push({ ...config });
+		}
+	});
+
+	setBundledExtensions([], []);
+	const store = new MemoryExtensionStore();
+	await store.put({
+		name: "hello",
+		enabled: 1,
+		config: JSON.stringify({ apiKey: "s3cret", channel: "#ops" }),
+		updated_at: 1
+	});
+	const calls = [];
+	const extensions = new PackageExtensions({ bundled: [withHook("hello", calls)], store, registry: createRegistry() });
+
+	await extensions.restore();
+	check(
+		"설치될 때 저장된 설정으로 onConfig 를 부른다",
+		calls.length === 1 && calls[0].apiKey === "s3cret" && calls[0].channel === "#ops",
+		JSON.stringify(calls)
+	);
+	check(
+		"onConfig 는 fetch 의 ctx.config 와 같은 값을 받는다",
+		JSON.stringify(calls[0]) === JSON.stringify(await extensions.config("hello")),
+		JSON.stringify(calls[0])
+	);
+
+	await extensions.setConfig("hello", { channel: "#dev" });
+	check(
+		"켜진 확장은 설정을 저장할 때 바로 최신 값을 받는다",
+		calls.length === 2 && calls[1].channel === "#dev" && calls[1].apiKey === "s3cret",
+		JSON.stringify(calls)
+	);
+
+	await extensions.toggle("hello", false);
+	check("끄면 onConfig 를 부르지 않는다", calls.length === 2, JSON.stringify(calls.length));
+	await extensions.setConfig("hello", { channel: "#run" });
+	check(
+		"꺼진 확장은 저장만 되고 아직 모른다",
+		calls.length === 2 && (await store.get("hello")).config.includes("#run"),
+		JSON.stringify(calls.length)
+	);
+
+	await extensions.toggle("hello", true);
+	check("다시 켜면 그동안 바뀐 설정을 받는다", calls.length === 3 && calls[2].channel === "#run", JSON.stringify(calls));
+
+	// A restart hands the saved settings over again, with no request needed first.
+	const again = [];
+	const restarted = new PackageExtensions({ bundled: [withHook("hello", again)], store, registry: createRegistry() });
+	await restarted.restore();
+	check(
+		"재시작한 에이전트는 HTTP 요청 없이도 설정을 안다",
+		again.length === 1 && again[0].channel === "#run",
+		JSON.stringify(again)
+	);
+
+	// Left off across a restart: nothing is installed, so nothing hears the settings.
+	await restarted.toggle("hello", false);
+	const keptOff = [];
+	const offRestart = new PackageExtensions({ bundled: [withHook("hello", keptOff)], store, registry: createRegistry() });
+	await offRestart.restore();
+	check("꺼진 채로 재시작하면 onConfig 를 부르지 않는다", keptOff.length === 0, JSON.stringify(keptOff));
+
+	// A built-in starts off, so it hears nothing until its switch goes on.
+	const builtinCalls = [];
+	const builtinRegistry = createRegistry();
+	const builtins = new PackageExtensions({
+		bundled: [],
+		builtins: [
+			{
+				extension: {
+					...helloExtension("builtin-hello"),
+					onConfig: (config) => {
+						builtinCalls.push({ ...config });
+					}
+				}
+			}
+		],
+		store: new MemoryExtensionStore(),
+		registry: builtinRegistry
+	});
+	await builtins.restore();
+	check("처음 꺼진 내장 확장은 onConfig 를 받지 않는다", builtinCalls.length === 0, JSON.stringify(builtinCalls));
+	await builtins.toggle("builtin-hello", true);
+	check(
+		"내장 확장도 켜질 때 설정을 받는다",
+		builtinCalls.length === 1 && JSON.stringify(builtinCalls[0]) === "{}",
+		JSON.stringify(builtinCalls)
+	);
+
+	// A hook that throws is logged, not raised: the switch and the save still stand.
+	const plainRegistry = createRegistry();
+	const plainOnly = new PackageExtensions({ bundled: [helloExtension("plain")], store: new MemoryExtensionStore(), registry: plainRegistry });
+	await plainOnly.restore();
+	check("onConfig 가 없는 확장도 예전처럼 설치된다", installed(plainRegistry).join(",") === "plain_tool", installed(plainRegistry).join(","));
+
+	const logged = [];
+	const originalError = console.error;
+	console.error = (...args) => logged.push(args.map((one) => String(one)).join(" "));
+	const boomStore = new MemoryExtensionStore();
+	const boomRegistry = createRegistry();
+	const boom = new PackageExtensions({
+		bundled: [
+			{
+				...settingsExtension("boom"),
+				onConfig: () => {
+					throw new Error("bad setting");
+				}
+			}
+		],
+		store: boomStore,
+		registry: boomRegistry
+	});
+	let raised = "";
+	try {
+		await boom.restore();
+	} catch (error) {
+		raised = error instanceof Error ? error.message : String(error);
+	}
+	check(
+		"onConfig 가 던져도 시작이 멈추지 않는다",
+		raised === "" && installed(boomRegistry).join(",") === "boom_tool",
+		raised === "" ? installed(boomRegistry).join(",") : raised
+	);
+	let saveRaised = "";
+	try {
+		await boom.setConfig("boom", { channel: "#x" });
+	} catch (error) {
+		saveRaised = error instanceof Error ? error.message : String(error);
+	}
+	console.error = originalError;
+	check("던진 이유를 로그로 남긴다", logged.some((line) => line.includes("bad setting")), JSON.stringify(logged));
+	check(
+		"onConfig 가 던져도 설정은 저장된다",
+		saveRaised === "" && (await boomStore.get("boom")).config.includes("#x"),
+		saveRaised === "" ? (await boomStore.get("boom")).config : saveRaised
+	);
+	check(
+		"저장할 때 onConfig 가 던져도 도구는 그대로 있다",
+		installed(boomRegistry).join(",") === "boom_tool",
+		installed(boomRegistry).join(",")
+	);
+}
+
+// ── onConfig 는 동기 전용: 프라미스를 돌려주는 훅은 거부된다 ─────────────
+// The return type is `undefined`, not `void`, so `async () => {}` is a type error
+// (test/types/on-config-sync.ts holds that half, compiled by `npm run check`). An
+// extension written in JavaScript — or cast past the type — can still be async, and
+// the install has already happened without waiting for it: the agent says so, and
+// swallows the promise so a late failure cannot surface as an unhandled rejection.
+{
+	setBundledExtensions([], []);
+	const logged = [];
+	const unhandled = [];
+	const originalError = console.error;
+	const onUnhandled = (reason) => unhandled.push(reason instanceof Error ? reason.message : String(reason));
+	const violations = () => logged.filter((line) => line.includes("must handle its settings synchronously"));
+	console.error = (...args) => logged.push(args.map((one) => String(one)).join(" "));
+	process.on("unhandledRejection", onUnhandled);
+	try {
+		const lateRegistry = createRegistry();
+		const lateStore = new MemoryExtensionStore();
+		const late = new PackageExtensions({
+			bundled: [
+				{
+					...settingsExtension("late"),
+					onConfig: async (config) => {
+						await sleep(5);
+						throw new Error(`bad channel ${JSON.stringify(config.channel)}`);
+					}
+				}
+			],
+			store: lateStore,
+			registry: lateRegistry
+		});
+		let startRaised = "";
+		try {
+			await late.restore();
+		} catch (error) {
+			startRaised = error instanceof Error ? error.message : String(error);
+		}
+		check(
+			"프라미스를 돌려주는 onConfig 는 동기 계약 위반으로 기록된다",
+			violations().length === 1 && violations()[0].includes('"late"'),
+			JSON.stringify(logged)
+		);
+		check(
+			"그래도 도구는 설치되고 시작은 멈추지 않는다",
+			startRaised === "" && installed(lateRegistry).join(",") === "late_tool",
+			`${startRaised} / ${installed(lateRegistry).join(",")}`
+		);
+
+		// The promise settles after the install; its failure is logged, not dropped.
+		await sleep(20);
+		check(
+			"늦게 실패한 프라미스도 로그로 남는다",
+			logged.some((line) => line.includes("onConfig failed after it returned a promise") && line.includes("bad channel")),
+			JSON.stringify(logged)
+		);
+		check("그 실패가 unhandled rejection 이 되지 않는다", unhandled.length === 0, JSON.stringify(unhandled));
+
+		// A save while the extension is on: the row is written and the tools stay put,
+		// with the same thing said about the promise.
+		await late.setConfig("late", { channel: "#ops" });
+		check(
+			"저장할 때도 프라미스 훅은 기록만 되고 설정은 남는다",
+			(await lateStore.get("late")).config.includes("#ops") && installed(lateRegistry).join(",") === "late_tool",
+			`${(await lateStore.get("late")).config} / ${installed(lateRegistry).join(",")}`
+		);
+		check("저장 경로에서도 같은 위반을 한 번 더 남긴다", violations().length === 2, JSON.stringify(violations()));
+		await sleep(20);
+		check("그 저장의 늦은 실패도 unhandled rejection 이 아니다", unhandled.length === 0, JSON.stringify(unhandled));
+
+		// A custom thenable is not a `Promise`, and is rejected just the same.
+		const thenableRegistry = createRegistry();
+		const thenable = new PackageExtensions({
+			bundled: [
+				{
+					...settingsExtension("thenable"),
+					onConfig: () => ({
+						then: (resolve) => resolve()
+					})
+				}
+			],
+			store: new MemoryExtensionStore(),
+			registry: thenableRegistry
+		});
+		await thenable.restore();
+		check(
+			"Promise 가 아닌 thenable 도 같은 계약으로 거부된다",
+			logged.some((line) => line.includes('"thenable"') && line.includes("must handle its settings synchronously")),
+			JSON.stringify(logged)
+		);
+		check("thenable 확장의 도구도 그대로 설치된다", installed(thenableRegistry).join(",") === "thenable_tool", installed(thenableRegistry).join(","));
+
+		// A synchronous hook returning nothing says nothing.
+		const quietRegistry = createRegistry();
+		const quiet = new PackageExtensions({
+			bundled: [{ ...settingsExtension("quiet"), onConfig: () => {} }],
+			store: new MemoryExtensionStore(),
+			registry: quietRegistry
+		});
+		await quiet.restore();
+		check(
+			"동기 훅은 아무 경고도 남기지 않는다",
+			installed(quietRegistry).join(",") === "quiet_tool" && !logged.some((line) => line.includes('"quiet"')),
+			JSON.stringify(logged)
+		);
+		check("그래도 아무것도 unhandled 로 새지 않았다", unhandled.length === 0, JSON.stringify(unhandled));
+	} finally {
+		process.off("unhandledRejection", onUnhandled);
+		console.error = originalError;
+	}
+}
+
+// ── onConfig 가 돌려준 값의 `then` 이 던져도 격리된다 ────────────────────
+// `isThenable()` reads `then`, and a getter runs the extension's own code there. A
+// throwing getter used to escape `notifyConfig()` — and start-up or a save with it —
+// because only the hook call sat inside the guard. The read is inside it now, so a
+// bad return value is logged like a bad hook and nothing else moves.
+{
+	setBundledExtensions([], []);
+	const logged = [];
+	const originalError = console.error;
+	console.error = (...args) => logged.push(args.map((one) => String(one)).join(" "));
+	/** A hook whose return value throws while its `then` is looked up. */
+	const throwingThen = () => ({
+		get then() {
+			throw new Error("bad then getter");
+		}
+	});
+	const rejections = () => logged.filter((line) => line.includes("rejected its settings"));
+	try {
+		// Start-up: the tools go on as usual and the start does not stop.
+		const startStore = new MemoryExtensionStore();
+		const startRegistry = createRegistry();
+		const starting = new PackageExtensions({
+			bundled: [{ ...settingsExtension("badThen"), onConfig: throwingThen }],
+			store: startStore,
+			registry: startRegistry
+		});
+		let startRaised = "";
+		try {
+			await starting.restore();
+		} catch (error) {
+			startRaised = error instanceof Error ? error.message : String(error);
+		}
+		check(
+			"then 이 던지는 값을 돌려줘도 restore 는 멈추지 않는다",
+			startRaised === "" && installed(startRegistry).join(",") === "badThen_tool",
+			`${startRaised} / ${installed(startRegistry).join(",")}`
+		);
+		check(
+			"그 실패도 훅 실패와 같은 로그로 남는다",
+			rejections().some((line) => line.includes("badThen") && line.includes("bad then getter")),
+			JSON.stringify(logged)
+		);
+
+		// Switching on: the same guard covers `toggle()`.
+		const toggleStore = new MemoryExtensionStore();
+		const toggleRegistry = createRegistry();
+		await toggleStore.put({ name: "badThen", enabled: 0, config: JSON.stringify({ channel: "#dev" }), updated_at: 1 });
+		const switchable = new PackageExtensions({
+			bundled: [{ ...settingsExtension("badThen"), onConfig: throwingThen }],
+			store: toggleStore,
+			registry: toggleRegistry
+		});
+		await switchable.restore();
+		let toggleRaised = "";
+		try {
+			await switchable.toggle("badThen", true);
+		} catch (error) {
+			toggleRaised = error instanceof Error ? error.message : String(error);
+		}
+		check(
+			"then 이 던져도 toggle 은 도구를 그대로 올린다",
+			toggleRaised === "" && installed(toggleRegistry).join(",") === "badThen_tool",
+			`${toggleRaised} / ${installed(toggleRegistry).join(",")}`
+		);
+
+		// Saving: what the owner sent stays in the row.
+		const saveStore = new MemoryExtensionStore();
+		const saveRegistry = createRegistry();
+		const saving = new PackageExtensions({
+			bundled: [{ ...settingsExtension("badThen"), onConfig: throwingThen }],
+			store: saveStore,
+			registry: saveRegistry
+		});
+		await saving.restore();
+		let saveRaised = "";
+		try {
+			await saving.setConfig("badThen", { channel: "#ops" });
+		} catch (error) {
+			saveRaised = error instanceof Error ? error.message : String(error);
+		}
+		check(
+			"then 이 던져도 setConfig 는 설정을 저장하고 도구를 그대로 둔다",
+			saveRaised === "" && (await saveStore.get("badThen")).config.includes("#ops") && installed(saveRegistry).join(",") === "badThen_tool",
+			`${saveRaised} / ${(await saveStore.get("badThen")).config} / ${installed(saveRegistry).join(",")}`
+		);
+		check(
+			"세 경로 모두 같은 훅 실패 하나씩만 남긴다",
+			rejections().length === 4,
+			JSON.stringify(rejections())
+		);
+		check(
+			"동기 계약 위반 경고를 대신 남기지 않는다",
+			!logged.some((line) => line.includes("must handle its settings synchronously")),
+			JSON.stringify(logged)
+		);
+	} finally {
+		console.error = originalError;
+	}
+}
+
+// ── onConfig 는 도구를 올리기 직전에 동기로 불린다 ─────────────────────
+// The hook is not awaited: it is a plain call in the same turn as the install, so
+// the tools go on the list as soon as it returns and nothing runs in between.
+{
+	/** An extension whose hook records what the registry held while it ran. */
+	const watched = (name, registry, log) => ({
+		...settingsExtension(name),
+		onConfig: (config) => {
+			log.push(`onConfig(${installed(registry).join(",") || "빈 목록"}):${config.channel ?? ""}`);
+		}
+	});
+
+	// Start-up: the hook runs with no tools yet, and the install follows it.
+	setBundledExtensions([], []);
+	const startRegistry = createRegistry();
+	const startLog = [];
+	const starting = new PackageExtensions({
+		bundled: [watched("slow", startRegistry, startLog)],
+		store: new MemoryExtensionStore(),
+		registry: startRegistry
+	});
+	await starting.restore();
+	check(
+		"restore: onConfig 는 도구가 올라오기 전에 불린다",
+		startLog.join("|") === "onConfig(빈 목록):" && installed(startRegistry).join(",") === "slow_tool",
+		`${startLog.join("|")} / ${installed(startRegistry).join(",")}`
+	);
+
+	// Switching on: the same order, with the values already saved.
+	const toggleRegistry = createRegistry();
+	const toggleLog = [];
+	const toggleStore = new MemoryExtensionStore();
+	await toggleStore.put({ name: "slow", enabled: 0, config: JSON.stringify({ channel: "#dev" }), updated_at: 1 });
+	const switchable = new PackageExtensions({
+		bundled: [watched("slow", toggleRegistry, toggleLog)],
+		store: toggleStore,
+		registry: toggleRegistry
+	});
+	await switchable.restore();
+	check(
+		"toggle: 꺼진 확장은 도구도 훅도 없다",
+		installed(toggleRegistry).length === 0 && toggleLog.length === 0,
+		`${installed(toggleRegistry).join(",")} / ${toggleLog.join("|")}`
+	);
+	await switchable.toggle("slow", true);
+	check(
+		"toggle: onConfig 는 도구가 올라오기 전에 저장된 값으로 불린다",
+		toggleLog.join("|") === "onConfig(빈 목록):#dev" && installed(toggleRegistry).join(",") === "slow_tool",
+		`${toggleLog.join("|")} / ${installed(toggleRegistry).join(",")}`
+	);
+
+	// Saving: the hook is called in place; the tools never leave the list.
+	const saveRegistry = createRegistry();
+	const saveLog = [];
+	const saving = new PackageExtensions({
+		bundled: [watched("slow", saveRegistry, saveLog)],
+		store: new MemoryExtensionStore(),
+		registry: saveRegistry
+	});
+	await saving.restore();
+	await saving.setConfig("slow", { channel: "#dev" });
+	check(
+		"setConfig: 도구를 내리지 않고 그 자리에서 새 값을 준다",
+		saveLog.join("|") === "onConfig(빈 목록):|onConfig(slow_tool):#dev" && installed(saveRegistry).join(",") === "slow_tool",
+		`${saveLog.join("|")} / ${installed(saveRegistry).join(",")}`
+	);
 }
 
 // ── 예전 표에 config 열을 더한다 ───────────────────────────────────────
@@ -743,20 +1178,28 @@ const hello = defineExtension({
 		})
 	]
 });
-// An ownagent extension: settings the owner fills in, and a route under /ext/hello.
+// An ownagent extension: settings the owner fills in, a hook that keeps them for
+// the tools, and a route under /ext/hello that reports what the hook was handed.
+const seen = { calls: 0, config: null };
 export default {
 	...hello,
 	config: [
 		{ key: "greeting", label: "Greeting" },
 		{ key: "token", label: "Token", secret: true }
 	],
+	onConfig: (config) => {
+		seen.calls += 1;
+		seen.config = config;
+	},
 	fetch: async (request, ctx) =>
 		Response.json({
 			url: new URL(request.url).pathname,
 			method: request.method,
 			body: await request.text(),
 			subpath: ctx.subpath,
-			config: ctx.config
+			config: ctx.config,
+			hook: seen.config,
+			hookCalls: seen.calls
 		})
 };
 `
@@ -877,6 +1320,11 @@ try {
 		JSON.stringify(pingBody)
 	);
 	check("설정을 저장하기 전에는 빈 값이다", pingBody.config.greeting === "" && pingBody.config.token === "", JSON.stringify(pingBody.config));
+	check(
+		"도구는 첫 HTTP 요청 전에 이미 저장된 설정을 받아 두었다",
+		pingBody.hookCalls === 1 && pingBody.hook.greeting === "",
+		JSON.stringify({ hook: pingBody.hook, hookCalls: pingBody.hookCalls })
+	);
 	const unknownExt = await fetch(`${a.url}/ext/nope/ping`);
 	check("모르는 확장의 /ext 는 404", unknownExt.status === 404, String(unknownExt.status));
 
@@ -896,6 +1344,11 @@ try {
 	);
 	const pingSaved = await (await fetch(`${a.url}/ext/hello/ping`, { method: "POST", body: "" })).json();
 	check("확장이 저장된 설정을 읽는다", pingSaved.config.greeting === "안녕" && pingSaved.config.token === "t0k", JSON.stringify(pingSaved.config));
+	check(
+		"설정을 저장하면 onConfig 가 도구 쪽에도 새 값을 준다",
+		pingSaved.hook.greeting === "안녕" && pingSaved.hook.token === "t0k" && pingSaved.hookCalls === 2,
+		JSON.stringify({ hook: pingSaved.hook, hookCalls: pingSaved.hookCalls })
+	);
 
 	const off = await (await fetch(`${a.url}/extensions/hello/toggle`, { method: "POST", headers: json, body: JSON.stringify({ enabled: false }) })).json();
 	check("토글이 도구를 레지스트리에서 뺀다", !off.tools.includes("hello_tool"), JSON.stringify(off.tools));
@@ -926,6 +1379,15 @@ try {
 		kept.extensions[0].config.greeting === "안녕" && !JSON.stringify(kept).includes("t0k"),
 		JSON.stringify(kept.extensions)
 	);
+	// It was left off across that restart: the hook heard nothing then, and hears
+	// the saved settings now that the switch went back on.
+	await fetch(`${a.url}/extensions/hello/toggle`, { method: "POST", headers: json, body: JSON.stringify({ enabled: true }) });
+	const switchedOn = await (await fetch(`${a.url}/ext/hello/ping`, { method: "POST", body: "" })).json();
+	check(
+		"꺼진 채 재시작한 확장은 켜질 때 저장된 설정을 받는다",
+		switchedOn.hookCalls === 1 && switchedOn.hook.greeting === "안녕" && switchedOn.hook.token === "t0k",
+		JSON.stringify({ hook: switchedOn.hook, hookCalls: switchedOn.hookCalls })
+	);
 	await a.stop();
 
 	// A moved agent: the target started fresh (extension on), the snapshot says off.
@@ -933,6 +1395,12 @@ try {
 	check("옮겨 받을 서버가 뜬다", await b.ready(), b.output().slice(0, 400));
 	const before = await (await fetch(`${b.url}/extensions`, { headers })).json();
 	check("새 서버에서는 확장이 켜져 있다", before.extensions.find((extension) => extension.name === "hello")?.enabled === true, JSON.stringify(before.extensions));
+	const beforeHook = await (await fetch(`${b.url}/ext/hello/ping`, { method: "POST", body: "" })).json();
+	check(
+		"옮기기 전 새 서버의 확장은 빈 설정으로 시작한다",
+		beforeHook.hookCalls === 1 && beforeHook.hook.greeting === "",
+		JSON.stringify({ hook: beforeHook.hook, hookCalls: beforeHook.hookCalls })
+	);
 	const imported = await (await fetch(`${b.url}/_import`, { method: "POST", headers: json, body: JSON.stringify(exported) })).json();
 	check("/_import 가 확장 스위치를 옮긴다", imported.extensions === 1, JSON.stringify(imported));
 	const after = await (await fetch(`${b.url}/extensions`, { headers })).json();
@@ -954,6 +1422,15 @@ try {
 		skipped.extensions === 1 && again.extensions.filter((extension) => extension.name === "hello").length === 1 &&
 			again.extensions.find((extension) => extension.name === "hello")?.enabled === false,
 		JSON.stringify({ skipped, again })
+	);
+	// The move brought the settings: switching the moved extension on hands its
+	// tools the source's values, not this server's empty ones.
+	await fetch(`${b.url}/extensions/hello/toggle`, { method: "POST", headers: json, body: JSON.stringify({ enabled: true }) });
+	const movedHook = await (await fetch(`${b.url}/ext/hello/ping`, { method: "POST", body: "" })).json();
+	check(
+		"옮긴 설정이 켜질 때 onConfig 로 도구에 닿는다",
+		movedHook.hook.greeting === "안녕" && movedHook.hook.token === "t0k" && movedHook.hookCalls === 2,
+		JSON.stringify({ hook: movedHook.hook, hookCalls: movedHook.hookCalls })
 	);
 	await b.stop();
 

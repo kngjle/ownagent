@@ -395,8 +395,8 @@ or Firestore — so a restart keeps it, and `/_export` · `/_import` carry it wh
 
 ### Extension settings and routes
 
-An `ownagent` extension is a `pi-durable` `Extension` with two optional additions; one that has
-neither is a plain `pi-durable` extension and works as before:
+An `ownagent` extension is a `pi-durable` `Extension` with three optional additions; one that has
+none of them is a plain `pi-durable` extension and works as before:
 
 ```ts
 export default {
@@ -405,6 +405,9 @@ export default {
     { key: "apiKey", label: "API key", secret: true },
     { key: "channel", label: "Channel" }
   ],
+  onConfig: (config) => {               // the same settings, for the tools (sync)
+    saved = config;
+  },
   fetch: async (request, ctx) => {      // /ext/<name>/… , with the request as it was sent
     const detail = await ctx.run({ threadId: "inbox", message: request.headers.get("X-Text") ?? "" });
     ctx.waitUntil(sendReceipt(detail.text));   // background work the runtime keeps alive
@@ -415,6 +418,15 @@ export default {
 
 - `ctx.config` is every saved setting, secrets included. `GET /extensions` shows non-secret values
   and only whether a secret is saved, so a key never travels back to a browser.
+- `onConfig(config)` is how the tools get those settings: `ctx.config` reaches a `fetch` handler
+  only. The agent calls it when the extension's tools are installed (a start, a `move`, its switch
+  turned on) and again when settings are saved while it is on, with the same object `fetch` sees.
+  It is synchronous and called right before the tools go on the model's list, so keep it short:
+  hold the values in memory, and let a client or a network call wait for the tool's `execute()`.
+  It returns nothing, and its type says so (`=> undefined`, not `void`), so an `async` hook is a
+  compile error; one that arrives anyway from JavaScript is logged and its promise dropped, never
+  waited on. A hook that throws is logged and costs neither the other extensions, the install nor
+  the save.
 - `ctx.run()` puts a message on a thread and returns `{ threadId, status, text, reason?, model? }` —
   the same thread mapping and model choice `POST /run` uses: the default model and the keys saved in
   the web UI, so an extension or a Slack message runs on what the owner set up in the browser.
