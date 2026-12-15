@@ -92,21 +92,19 @@ export interface OwnExtension extends Extension {
 	 * turned on) and again after the owner saves settings while it is on. The
 	 * argument is what `fetch` would get as `ctx.config` — the declared settings,
 	 * secrets included — and a start with nothing saved yet passes them empty.
-	 * The agent calls it and waits for it before `registry.install()` puts the
-	 * extension's tools on the model's list, so a turn that starts while that
-	 * runs never reaches a tool whose keys or clients are still unset — the
-	 * install waits for the hook whether it comes from a start-up restore or a
-	 * switch turned on. A save while the extension is on is gated the same way:
-	 * the tools are uninstalled for the length of the hook and installed again
-	 * once it settles. Every install that follows a hook reads the switch row
-	 * again first, so turning the extension off while the hook is still running
-	 * is the choice that stands: its tools stay down when the hook ends.
+	 *
+	 * It is synchronous: keep what it hands you in memory (`saved = config`) and
+	 * leave anything slower — a client, a network call — to the tool's
+	 * `execute()`, where the turn is already waiting. The agent calls it right
+	 * before `registry.install()` puts the tools on the model's list, so nothing
+	 * runs between the settings and the tools that read them, and a save while
+	 * the extension is on hands them over in place.
 	 *
 	 * A hook that throws is logged and does not stop the other extensions from
 	 * loading or the owner from saving. An extension that reads its settings from
 	 * `fetch` alone needs none of this.
 	 */
-	onConfig?: (config: Readonly<Record<string, string>>) => void | Promise<void>;
+	onConfig?: (config: Readonly<Record<string, string>>) => void;
 	/**
 	 * Answer a request under `/ext/<name>`. The request arrives as it was sent
 	 * (URL, headers and body untouched), because a webhook's signature is over
@@ -252,6 +250,20 @@ export function extensionConfigText(config: Readonly<Record<string, string>> | u
 }
 
 /**
+ * A row's saved settings as the extension's own code reads them: the fields it
+ * declares, an unsaved one empty, and no key it does not declare. This is the
+ * value `fetch` gets as `ctx.config` and `onConfig` is handed.
+ */
+function declaredConfig(
+	extension: OwnExtension,
+	stored: Readonly<Record<string, string>>
+): Record<string, string> {
+	const config: Record<string, string> = {};
+	for (const field of extension.config ?? []) config[field.key] = stored[field.key] ?? "";
+	return config;
+}
+
+/**
  * `ExtensionStore` over the `package_extensions` table both SQLite runtimes have.
  *
  * The table was `(name, enabled, updated_at)` before the settings arrived, and a
@@ -390,10 +402,9 @@ export class PackageExtensions {
 	 * switches it on. One switched off stays off across restarts.
 	 *
 	 * An extension that ends up installed is handed its saved settings through
-	 * `onConfig` before it is installed: the hook is awaited first, so no turn
-	 * sees a tool whose settings are still unset. That is also where a moved
-	 * agent's settings arrive — `/_import` writes the rows and the runtime calls
-	 * this after it.
+	 * `onConfig` just before it is installed. That is also where a moved agent's
+	 * settings arrive — `/_import` writes the rows and the runtime calls this
+	 * after it.
 	 */
 	async restore(): Promise<void> {
 		const rows = new Map((await this.store.list()).map((row) => [row.name, row]));
@@ -406,14 +417,13 @@ export class PackageExtensions {
 					continue;
 				}
 				await this.store.put({ name, enabled: 1, config: extensionConfigText(undefined), updated_at: Date.now() });
-				await this.notifyConfig(entry.extension);
-				if (await this.enabled(name)) this.registry.install(entry.extension);
+				this.notifyConfig(entry.extension, declaredConfig(entry.extension, {}));
+				this.registry.install(entry.extension);
 				continue;
 			}
 			if (row.enabled === 1) {
-				await this.notifyConfig(entry.extension);
-				// The row is read again, the way every install after a hook is: see `toggle()`.
-				if (await this.enabled(name)) this.registry.install(entry.extension);
+				this.notifyConfig(entry.extension, declaredConfig(entry.extension, parseExtensionConfig(row.config)));
+				this.registry.install(entry.extension);
 			} else this.registry.uninstall(entry.extension);
 		}
 	}
@@ -456,10 +466,7 @@ export class PackageExtensions {
 	/** One extension's saved settings, secrets included, for its own code to read. */
 	async config(name: string): Promise<Record<string, string>> {
 		const extension = this.require(name);
-		const stored = parseExtensionConfig((await this.store.get(name))?.config);
-		const config: Record<string, string> = {};
-		for (const field of extension.config ?? []) config[field.key] = stored[field.key] ?? "";
-		return config;
+		return declaredConfig(extension, parseExtensionConfig((await this.store.get(name))?.config));
 	}
 
 	/**
@@ -469,15 +476,9 @@ export class PackageExtensions {
 	 *
 	 * An extension that is on is told the saved settings at once (`onConfig`); one
 	 * that is off hears them when its switch goes back on, so nothing reads a
-	 * setting the owner changed while its tools were away.
-	 *
-	 * Telling an extension that is on takes its tools down for the length of the
-	 * hook: they are uninstalled before `onConfig` is called and installed again
-	 * after it settles, so a turn running while the hook rebuilds a client or a
-	 * key cannot call a tool against the old settings or a half-built one. The row
-	 * is already written, so the switch reads on throughout, and a hook that
-	 * throws is logged like everywhere else — the tools come back either way, unless
-	 * the extension was switched off while the hook ran, which leaves them down.
+	 * setting the owner changed while its tools were away. The hook is passed the
+	 * values just written, with the tools left exactly where they are: it is
+	 * synchronous, so no turn runs while they arrive.
 	 */
 	async setConfig(name: string, patch: Readonly<Record<string, string>>): Promise<PackageExtensionInfo[]> {
 		const extension = this.require(name);
@@ -499,41 +500,29 @@ export class PackageExtensions {
 			config: extensionConfigText(stored),
 			updated_at: Date.now()
 		});
-		if (await this.enabled(name)) {
-			this.registry.uninstall(extension);
-			try {
-				await this.notifyConfig(extension);
-			} finally {
-				// An owner who switched the extension off while the hook ran made the later
-				// choice, so the tools stay down rather than going back up behind it.
-				if (await this.enabled(name)) this.registry.install(extension);
-			}
-		}
+		if (await this.enabled(name)) this.notifyConfig(extension, declaredConfig(extension, stored));
 		return this.state();
 	}
 
 	/**
 	 * Switch one extension on or off, keeping the choice for the next start.
 	 *
-	 * Switching on hands the extension its saved settings and waits for the hook
-	 * before the tools are installed, so a turn that starts mid-toggle never
-	 * reaches a tool whose settings are still unset.
+	 * Switching on hands the extension its saved settings and installs its tools
+	 * in the same turn, so the tools never appear without the settings they run on.
 	 */
 	async toggle(name: string, enabled: boolean): Promise<PackageExtensionInfo[]> {
 		const extension = this.require(name);
 		const row = await this.store.get(name);
+		const stored = parseExtensionConfig(row?.config);
 		await this.store.put({
 			name,
 			enabled: enabled ? 1 : 0,
-			config: extensionConfigText(parseExtensionConfig(row?.config)),
+			config: extensionConfigText(stored),
 			updated_at: Date.now()
 		});
 		if (enabled) {
-			await this.notifyConfig(extension);
-			// Reading the row again is what keeps a switch-off that arrived while the hook
-			// ran from being undone: its uninstall is the last word, and the tools do not
-			// come back for an extension the owner has already turned off.
-			if (await this.enabled(name)) this.registry.install(extension);
+			this.notifyConfig(extension, declaredConfig(extension, stored));
+			this.registry.install(extension);
 		} else this.registry.uninstall(extension);
 		return this.state();
 	}
@@ -542,21 +531,21 @@ export class PackageExtensions {
 	 * Hand one extension its saved settings through `onConfig`, the same settings
 	 * its `fetch` reads as `ctx.config`.
 	 *
-	 * Every path that installs an extension's tools awaits this first, so the tools
-	 * become visible only once the hook has settled: `restore()` and `toggle()`,
-	 * and `setConfig()` on an extension that is on, which takes the tools down
-	 * around the hook and puts them back after it.
+	 * It is called synchronously, right before the install on the two paths that
+	 * install tools (`restore()`, `toggle()`) and right after the row is written
+	 * on a save (`setConfig()`), so the settings and the tools that read them never
+	 * have a turn between them.
 	 *
 	 * A hook that throws is logged rather than raised: one extension's bad setting
 	 * must not keep the others from loading at start-up, or take back a save the
 	 * owner already made (the row holds the value either way, and the next install
 	 * hands it over again).
 	 */
-	private async notifyConfig(extension: OwnExtension): Promise<void> {
+	private notifyConfig(extension: OwnExtension, config: Readonly<Record<string, string>>): void {
 		const hook = extension.onConfig;
 		if (hook === undefined) return;
 		try {
-			await hook(await this.config(extension.name));
+			hook(config);
 		} catch (error) {
 			console.error(`package extension ${JSON.stringify(extension.name)} rejected its settings:`, error);
 		}

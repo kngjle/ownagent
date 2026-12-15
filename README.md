@@ -405,7 +405,7 @@ export default {
     { key: "apiKey", label: "API key", secret: true },
     { key: "channel", label: "Channel" }
   ],
-  onConfig: (config) => {               // the same settings, for the tools
+  onConfig: (config) => {               // the same settings, for the tools (sync)
     saved = config;
   },
   fetch: async (request, ctx) => {      // /ext/<name>/… , with the request as it was sent
@@ -420,11 +420,10 @@ export default {
   and only whether a secret is saved, so a key never travels back to a browser.
 - `onConfig(config)` is how the tools get those settings: `ctx.config` reaches a `fetch` handler
   only. The agent calls it when the extension's tools are installed (a start, a `move`, its switch
-  turned on) and again when settings are saved while it is on, with the same object `fetch` sees —
-  and it waits for the hook before the tools are installed, so no turn reaches a tool whose key or
-  channel is still unset. A save on an extension that is on takes its tools down for the length of
-  the hook and installs them again after it. A hook that throws is logged and costs neither the
-  other extensions, the install nor the save.
+  turned on) and again when settings are saved while it is on, with the same object `fetch` sees.
+  It is synchronous and called right before the tools go on the model's list, so keep it short:
+  hold the values in memory, and let a client or a network call wait for the tool's `execute()`.
+  A hook that throws is logged and costs neither the other extensions, the install nor the save.
 - `ctx.run()` puts a message on a thread and returns `{ threadId, status, text, reason?, model? }` —
   the same thread mapping and model choice `POST /run` uses: the default model and the keys saved in
   the web UI, so an extension or a Slack message runs on what the owner set up in the browser.

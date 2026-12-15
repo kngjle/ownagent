@@ -3,8 +3,7 @@
 //   node test/extensions-test.mjs
 //  - PackageExtensions: 처음 실린 확장은 켜진 채 설치되고, 토글은 저장되어 재시작 뒤에도 남는다.
 //  - onConfig: 설치·토글·설정 저장 때 확장의 도구들도 저장된 설정을 받고, 꺼진 동안에는 받지 않는다.
-//  - onConfig 순서: 도구는 비동기 onConfig 가 끝난 뒤에야 레지스트리에 보인다.
-//  - onConfig 경합: 그 훅을 기다리는 동안 확장을 끄면, 훅이 끝나도 도구가 다시 올라오지 않는다.
+//  - onConfig 순서: 동기 훅은 도구를 올리기 직전에 불리고, 설치가 곧바로 이어진다.
 //  - GET /extensions: 패키지 확장과 MCP 서버가 `kind` 로 구분된 한 목록으로 온다.
 //  - /_export → /_import: 확장 스위치가 스냅샷을 따라 옮겨진다(이미 있으면 건너뛴다).
 //  - CLI --ext: 두 번 주면 배열이고, 생성한 엔트리가 확장을 런타임에 넘긴다(그리고 specifier 도 남긴다).
@@ -455,293 +454,77 @@ function installed(registry) {
 		saveRaised === "" ? (await boomStore.get("boom")).config : saveRaised
 	);
 	check(
-		"저장할 때 onConfig 가 던져도 도구는 다시 올라온다",
+		"저장할 때 onConfig 가 던져도 도구는 그대로 있다",
 		installed(boomRegistry).join(",") === "boom_tool",
 		installed(boomRegistry).join(",")
 	);
 }
 
-// ── onConfig 가 끝난 뒤에야 도구를 노출한다 ────────────────────────
+// ── onConfig 는 도구를 올리기 직전에 동기로 불린다 ─────────────────────
+// The hook is not awaited: it is a plain call in the same turn as the install, so
+// the tools go on the list as soon as it returns and nothing runs in between.
 {
-	/** An extension whose `onConfig` stays open until the test lets it go. */
-	const gated = (name, events) => {
-		let release;
-		const gate = new Promise((settle) => {
-			release = settle;
-		});
-		return {
-			extension: {
-				...settingsExtension(name),
-				onConfig: async () => {
-					events.push("onConfig:start");
-					await gate;
-					events.push("onConfig:done");
-				}
-			},
-			release: () => release()
-		};
-	};
+	/** An extension whose hook records what the registry held while it ran. */
+	const watched = (name, registry, log) => ({
+		...settingsExtension(name),
+		onConfig: (config) => {
+			log.push(`onConfig(${installed(registry).join(",") || "빈 목록"}):${config.channel ?? ""}`);
+		}
+	});
 
-	/** Wait until the hook has been entered, so the checks land in the middle of the call. */
-	const untilStarted = async (events) => {
-		for (let tries = 0; tries < 500 && events.length === 0; tries += 1) await sleep(1);
-	};
-
-	// Start-up: the hook is still open, and the tools must not be there yet.
+	// Start-up: the hook runs with no tools yet, and the install follows it.
 	setBundledExtensions([], []);
 	const startRegistry = createRegistry();
-	const startEvents = [];
-	const starting = gated("slow", startEvents);
-	const onStart = new PackageExtensions({
-		bundled: [starting.extension],
+	const startLog = [];
+	const starting = new PackageExtensions({
+		bundled: [watched("slow", startRegistry, startLog)],
 		store: new MemoryExtensionStore(),
 		registry: startRegistry
 	});
-	const restoring = onStart.restore();
-	await untilStarted(startEvents);
+	await starting.restore();
 	check(
-		"restore: 비동기 onConfig 가 끝나기 전에는 도구가 보이지 않는다",
-		startEvents[0] === "onConfig:start" && installed(startRegistry).length === 0,
-		`${JSON.stringify(startEvents)} / ${installed(startRegistry).join(",")}`
-	);
-	starting.release();
-	await restoring;
-	check(
-		"restore: onConfig 가 끝난 뒤에 도구가 등록된다",
-		installed(startRegistry).join(",") === "slow_tool" && startEvents.join(",") === "onConfig:start,onConfig:done",
-		`${installed(startRegistry).join(",")} / ${startEvents.join(",")}`
+		"restore: onConfig 는 도구가 올라오기 전에 불린다",
+		startLog.join("|") === "onConfig(빈 목록):" && installed(startRegistry).join(",") === "slow_tool",
+		`${startLog.join("|")} / ${installed(startRegistry).join(",")}`
 	);
 
-	// Switching on: the same order, from an extension that starts off.
+	// Switching on: the same order, with the values already saved.
 	const toggleRegistry = createRegistry();
-	const toggleEvents = [];
-	const toggled = gated("slow", toggleEvents);
+	const toggleLog = [];
 	const toggleStore = new MemoryExtensionStore();
-	await toggleStore.put({ name: "slow", enabled: 0, config: "{}", updated_at: 1 });
-	const switchable = new PackageExtensions({ bundled: [toggled.extension], store: toggleStore, registry: toggleRegistry });
+	await toggleStore.put({ name: "slow", enabled: 0, config: JSON.stringify({ channel: "#dev" }), updated_at: 1 });
+	const switchable = new PackageExtensions({
+		bundled: [watched("slow", toggleRegistry, toggleLog)],
+		store: toggleStore,
+		registry: toggleRegistry
+	});
 	await switchable.restore();
-	check("toggle: 꺼진 확장은 도구가 없다", installed(toggleRegistry).length === 0, installed(toggleRegistry).join(","));
-	const switching = switchable.toggle("slow", true);
-	await untilStarted(toggleEvents);
 	check(
-		"toggle: 비동기 onConfig 가 끝나기 전에는 도구가 보이지 않는다",
-		toggleEvents[0] === "onConfig:start" && installed(toggleRegistry).length === 0,
-		`${JSON.stringify(toggleEvents)} / ${installed(toggleRegistry).join(",")}`
+		"toggle: 꺼진 확장은 도구도 훅도 없다",
+		installed(toggleRegistry).length === 0 && toggleLog.length === 0,
+		`${installed(toggleRegistry).join(",")} / ${toggleLog.join("|")}`
 	);
-	toggled.release();
-	await switching;
+	await switchable.toggle("slow", true);
 	check(
-		"toggle: onConfig 가 끝난 뒤에 도구가 등록된다",
-		installed(toggleRegistry).join(",") === "slow_tool" && toggleEvents.join(",") === "onConfig:start,onConfig:done",
-		`${installed(toggleRegistry).join(",")} / ${toggleEvents.join(",")}`
-	);
-	check(
-		"toggle: 켠 뒤에는 스위치도 켜진 채로 남는다",
-		(await toggleStore.get("slow")).enabled === 1,
-		JSON.stringify(await toggleStore.get("slow"))
+		"toggle: onConfig 는 도구가 올라오기 전에 저장된 값으로 불린다",
+		toggleLog.join("|") === "onConfig(빈 목록):#dev" && installed(toggleRegistry).join(",") === "slow_tool",
+		`${toggleLog.join("|")} / ${installed(toggleRegistry).join(",")}`
 	);
 
-	// Saving settings on an extension that is on: the tools come down for as long as
-	// the hook runs and go back up after it, so a turn in between never reaches a
-	// tool that is being handed new settings.
+	// Saving: the hook is called in place; the tools never leave the list.
 	const saveRegistry = createRegistry();
-	const saveEvents = [];
-	const saveConfigs = [];
-	let releaseSave;
-	const saveGate = new Promise((settle) => {
-		releaseSave = settle;
-	});
-	let saveCalls = 0;
+	const saveLog = [];
 	const saving = new PackageExtensions({
-		bundled: [
-			{
-				...settingsExtension("slow"),
-				onConfig: async (config) => {
-					saveCalls += 1;
-					saveConfigs.push({ ...config });
-					// The start-up restore has nothing to wait for; the save is the one held open.
-					if (saveCalls === 1) return;
-					saveEvents.push("onConfig:start");
-					await saveGate;
-					saveEvents.push("onConfig:done");
-				}
-			}
-		],
+		bundled: [watched("slow", saveRegistry, saveLog)],
 		store: new MemoryExtensionStore(),
 		registry: saveRegistry
 	});
 	await saving.restore();
+	await saving.setConfig("slow", { channel: "#dev" });
 	check(
-		"setConfig: 켜진 확장은 시작할 때 도구가 올라와 있다",
-		installed(saveRegistry).join(",") === "slow_tool",
-		installed(saveRegistry).join(",")
-	);
-	const savePending = saving.setConfig("slow", { channel: "#dev" });
-	await untilStarted(saveEvents);
-	const midSave = (await saving.state()).find((one) => one.name === "slow");
-	check(
-		"setConfig: 비동기 onConfig 가 끝나기 전에는 도구가 내려가 있다",
-		saveEvents[0] === "onConfig:start" && installed(saveRegistry).length === 0,
-		`${JSON.stringify(saveEvents)} / ${installed(saveRegistry).join(",")}`
-	);
-	check(
-		"setConfig: 도구가 내려가 있는 동안에도 스위치는 켜진 채로 보이고 새 값이 남는다",
-		midSave.enabled === true && midSave.config.channel === "#dev",
-		JSON.stringify(midSave)
-	);
-	releaseSave();
-	await savePending;
-	check(
-		"setConfig: onConfig 가 끝난 뒤에 도구가 다시 올라온다",
-		installed(saveRegistry).join(",") === "slow_tool" && saveEvents.join(",") === "onConfig:start,onConfig:done",
-		`${installed(saveRegistry).join(",")} / ${saveEvents.join(",")}`
-	);
-	check(
-		"setConfig: 다시 올라온 훅은 저장한 새 값을 받았다",
-		saveCalls === 2 && saveConfigs[1].channel === "#dev",
-		JSON.stringify(saveConfigs)
-	);
-
-	// A hook that throws on a switch-on is only logged: the tools are installed anyway.
-	const errors = [];
-	const originalError = console.error;
-	console.error = (...args) => errors.push(args.map((one) => String(one)).join(" "));
-	const throwingRegistry = createRegistry();
-	const throwingStore = new MemoryExtensionStore();
-	await throwingStore.put({ name: "boom", enabled: 0, config: "{}", updated_at: 1 });
-	const throwing = new PackageExtensions({
-		bundled: [
-			{
-				...settingsExtension("boom"),
-				onConfig: () => {
-					throw new Error("bad setting");
-				}
-			}
-		],
-		store: throwingStore,
-		registry: throwingRegistry
-	});
-	let switchRaised = "";
-	try {
-		await throwing.restore();
-		await throwing.toggle("boom", true);
-	} catch (error) {
-		switchRaised = error instanceof Error ? error.message : String(error);
-	} finally {
-		console.error = originalError;
-	}
-	check(
-		"켤 때 onConfig 가 던져도 도구는 설치된다",
-		switchRaised === "" && installed(throwingRegistry).join(",") === "boom_tool",
-		switchRaised === "" ? installed(throwingRegistry).join(",") : switchRaised
-	);
-	check("던진 이유를 로그로 남긴다", errors.some((line) => line.includes("bad setting")), JSON.stringify(errors));
-}
-
-// ── onConfig 를 기다리는 동안 끄면 도구가 돌아오지 않는다 ───────────────
-// A switch-off that lands while the hook is still running is the later choice: the
-// install that follows the hook must not put the tools back on the model's list.
-{
-	/** Wait until the hook has been entered, so the switch-off lands in the middle of the call. */
-	const untilHook = async (events) => {
-		for (let tries = 0; tries < 500 && events.length === 0; tries += 1) await sleep(1);
-	};
-
-	// toggle(name, true) held open by the hook, and the owner turns it off meanwhile.
-	setBundledExtensions([], []);
-	const turnRegistry = createRegistry();
-	const turnStore = new MemoryExtensionStore();
-	await turnStore.put({ name: "slow", enabled: 0, config: "{}", updated_at: 1 });
-	const turnEvents = [];
-	let releaseTurn;
-	const turnGate = new Promise((settle) => {
-		releaseTurn = settle;
-	});
-	const turning = new PackageExtensions({
-		bundled: [
-			{
-				...settingsExtension("slow"),
-				onConfig: async () => {
-					turnEvents.push("onConfig:start");
-					await turnGate;
-					turnEvents.push("onConfig:done");
-				}
-			}
-		],
-		store: turnStore,
-		registry: turnRegistry
-	});
-	await turning.restore();
-	const turningOn = turning.toggle("slow", true);
-	await untilHook(turnEvents);
-	await turning.toggle("slow", false);
-	releaseTurn();
-	await turningOn;
-	check(
-		"toggle 경합: 켜는 훅을 기다리는 동안 끄면 훅이 끝나도 도구가 돌아오지 않는다",
-		installed(turnRegistry).length === 0 && turnEvents.join(",") === "onConfig:start,onConfig:done",
-		`${installed(turnRegistry).join(",")} / ${turnEvents.join(",")}`
-	);
-	check(
-		"toggle 경합: 스위치는 꺼진 채로 남는다",
-		(await turning.state()).find((one) => one.name === "slow").enabled === false &&
-			(await turnStore.get("slow")).enabled === 0,
-		JSON.stringify(await turnStore.get("slow"))
-	);
-
-	// setConfig() held open by the hook, and the owner turns the extension off meanwhile:
-	// the tools stay down instead of coming back behind the switch.
-	const saveRegistry = createRegistry();
-	const saveStore = new MemoryExtensionStore();
-	const saveEvents = [];
-	let releasedSave;
-	const saveGate = new Promise((settle) => {
-		releasedSave = settle;
-	});
-	let saveCalls = 0;
-	const saving = new PackageExtensions({
-		bundled: [
-			{
-				...settingsExtension("slow"),
-				onConfig: async () => {
-					saveCalls += 1;
-					// The start-up restore has nothing to wait for; the save is the one held open.
-					if (saveCalls === 1) return;
-					saveEvents.push("onConfig:start");
-					await saveGate;
-					saveEvents.push("onConfig:done");
-				}
-			}
-		],
-		store: saveStore,
-		registry: saveRegistry
-	});
-	await saving.restore();
-	check(
-		"setConfig 경합: 시작할 때는 도구가 올라와 있다",
-		installed(saveRegistry).join(",") === "slow_tool",
-		installed(saveRegistry).join(",")
-	);
-	const savingPending = saving.setConfig("slow", { channel: "#dev" });
-	await untilHook(saveEvents);
-	check(
-		"setConfig 경합: 저장하는 동안 도구가 내려가 있다",
-		installed(saveRegistry).length === 0,
-		installed(saveRegistry).join(",")
-	);
-	await saving.toggle("slow", false);
-	releasedSave();
-	await savingPending;
-	check(
-		"setConfig 경합: 저장을 기다리는 동안 끄면 훅이 끝나도 도구가 다시 올라오지 않는다",
-		installed(saveRegistry).length === 0 && saveEvents.join(",") === "onConfig:start,onConfig:done",
-		`${installed(saveRegistry).join(",")} / ${saveEvents.join(",")}`
-	);
-	const savedWhileOff = await saveStore.get("slow");
-	check(
-		"setConfig 경합: 스위치는 꺼진 채로 남고 저장한 값은 남는다",
-		savedWhileOff.enabled === 0 && savedWhileOff.config.includes("#dev"),
-		JSON.stringify(savedWhileOff)
+		"setConfig: 도구를 내리지 않고 그 자리에서 새 값을 준다",
+		saveLog.join("|") === "onConfig(빈 목록):|onConfig(slow_tool):#dev" && installed(saveRegistry).join(",") === "slow_tool",
+		`${saveLog.join("|")} / ${installed(saveRegistry).join(",")}`
 	);
 }
 
