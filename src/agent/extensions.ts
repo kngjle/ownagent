@@ -92,8 +92,11 @@ export interface OwnExtension extends Extension {
 	 * turned on) and again after the owner saves settings while it is on. The
 	 * argument is what `fetch` would get as `ctx.config` — the declared settings,
 	 * secrets included — and a start with nothing saved yet passes them empty.
-	 * The agent awaits it before that install is done, so tools it offers at
-	 * start-up already have the settings.
+	 * The agent calls it and waits for it before `registry.install()` puts the
+	 * extension's tools on the model's list, so a turn that starts while that
+	 * runs never reaches a tool whose keys or clients are still unset — the
+	 * install waits for the hook whether it comes from a start-up restore or a
+	 * switch turned on.
 	 *
 	 * A hook that throws is logged and does not stop the other extensions from
 	 * loading or the owner from saving. An extension that reads its settings from
@@ -383,8 +386,10 @@ export class PackageExtensions {
 	 * switches it on. One switched off stays off across restarts.
 	 *
 	 * An extension that ends up installed is handed its saved settings through
-	 * `onConfig`, which is where a moved agent's settings arrive too: `/_import`
-	 * writes the rows and the runtime calls this after it.
+	 * `onConfig` before it is installed: the hook is awaited first, so no turn
+	 * sees a tool whose settings are still unset. That is also where a moved
+	 * agent's settings arrive — `/_import` writes the rows and the runtime calls
+	 * this after it.
 	 */
 	async restore(): Promise<void> {
 		const rows = new Map((await this.store.list()).map((row) => [row.name, row]));
@@ -397,13 +402,13 @@ export class PackageExtensions {
 					continue;
 				}
 				await this.store.put({ name, enabled: 1, config: extensionConfigText(undefined), updated_at: Date.now() });
-				this.registry.install(entry.extension);
 				await this.notifyConfig(entry.extension);
+				this.registry.install(entry.extension);
 				continue;
 			}
 			if (row.enabled === 1) {
-				this.registry.install(entry.extension);
 				await this.notifyConfig(entry.extension);
+				this.registry.install(entry.extension);
 			} else this.registry.uninstall(entry.extension);
 		}
 	}
@@ -485,7 +490,13 @@ export class PackageExtensions {
 		return this.state();
 	}
 
-	/** Switch one extension on or off, keeping the choice for the next start. */
+	/**
+	 * Switch one extension on or off, keeping the choice for the next start.
+	 *
+	 * Switching on hands the extension its saved settings and waits for the hook
+	 * before the tools are installed, so a turn that starts mid-toggle never
+	 * reaches a tool whose settings are still unset.
+	 */
 	async toggle(name: string, enabled: boolean): Promise<PackageExtensionInfo[]> {
 		const extension = this.require(name);
 		const row = await this.store.get(name);
@@ -496,8 +507,8 @@ export class PackageExtensions {
 			updated_at: Date.now()
 		});
 		if (enabled) {
-			this.registry.install(extension);
 			await this.notifyConfig(extension);
+			this.registry.install(extension);
 		} else this.registry.uninstall(extension);
 		return this.state();
 	}
@@ -505,6 +516,9 @@ export class PackageExtensions {
 	/**
 	 * Hand one extension its saved settings through `onConfig`, the same settings
 	 * its `fetch` reads as `ctx.config`.
+	 *
+	 * Every path that installs an extension's tools (`restore()`, `toggle()`) awaits
+	 * this first, so the tools become visible only once the hook has settled.
 	 *
 	 * A hook that throws is logged rather than raised: one extension's bad setting
 	 * must not keep the others from loading at start-up, or take back a save the

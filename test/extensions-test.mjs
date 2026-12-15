@@ -3,6 +3,7 @@
 //   node test/extensions-test.mjs
 //  - PackageExtensions: 처음 실린 확장은 켜진 채 설치되고, 토글은 저장되어 재시작 뒤에도 남는다.
 //  - onConfig: 설치·토글·설정 저장 때 확장의 도구들도 저장된 설정을 받고, 꺼진 동안에는 받지 않는다.
+//  - onConfig 순서: 도구는 비동기 onConfig 가 끝난 뒤에야 레지스트리에 보인다.
 //  - GET /extensions: 패키지 확장과 MCP 서버가 `kind` 로 구분된 한 목록으로 온다.
 //  - /_export → /_import: 확장 스위치가 스냅샷을 따라 옮겨진다(이미 있으면 건너뛴다).
 //  - CLI --ext: 두 번 주면 배열이고, 생성한 엔트리가 확장을 런타임에 넘긴다(그리고 specifier 도 남긴다).
@@ -452,6 +453,122 @@ function installed(registry) {
 		saveRaised === "" && (await boomStore.get("boom")).config.includes("#x"),
 		saveRaised === "" ? (await boomStore.get("boom")).config : saveRaised
 	);
+}
+
+// ── onConfig 가 끝난 뒤에야 도구를 노출한다 ────────────────────────
+{
+	/** An extension whose `onConfig` stays open until the test lets it go. */
+	const gated = (name, events) => {
+		let release;
+		const gate = new Promise((settle) => {
+			release = settle;
+		});
+		return {
+			extension: {
+				...settingsExtension(name),
+				onConfig: async () => {
+					events.push("onConfig:start");
+					await gate;
+					events.push("onConfig:done");
+				}
+			},
+			release: () => release()
+		};
+	};
+
+	/** Wait until the hook has been entered, so the checks land in the middle of the call. */
+	const untilStarted = async (events) => {
+		for (let tries = 0; tries < 500 && events.length === 0; tries += 1) await sleep(1);
+	};
+
+	// Start-up: the hook is still open, and the tools must not be there yet.
+	setBundledExtensions([], []);
+	const startRegistry = createRegistry();
+	const startEvents = [];
+	const starting = gated("slow", startEvents);
+	const onStart = new PackageExtensions({
+		bundled: [starting.extension],
+		store: new MemoryExtensionStore(),
+		registry: startRegistry
+	});
+	const restoring = onStart.restore();
+	await untilStarted(startEvents);
+	check(
+		"restore: 비동기 onConfig 가 끝나기 전에는 도구가 보이지 않는다",
+		startEvents[0] === "onConfig:start" && installed(startRegistry).length === 0,
+		`${JSON.stringify(startEvents)} / ${installed(startRegistry).join(",")}`
+	);
+	starting.release();
+	await restoring;
+	check(
+		"restore: onConfig 가 끝난 뒤에 도구가 등록된다",
+		installed(startRegistry).join(",") === "slow_tool" && startEvents.join(",") === "onConfig:start,onConfig:done",
+		`${installed(startRegistry).join(",")} / ${startEvents.join(",")}`
+	);
+
+	// Switching on: the same order, from an extension that starts off.
+	const toggleRegistry = createRegistry();
+	const toggleEvents = [];
+	const toggled = gated("slow", toggleEvents);
+	const toggleStore = new MemoryExtensionStore();
+	await toggleStore.put({ name: "slow", enabled: 0, config: "{}", updated_at: 1 });
+	const switchable = new PackageExtensions({ bundled: [toggled.extension], store: toggleStore, registry: toggleRegistry });
+	await switchable.restore();
+	check("toggle: 꺼진 확장은 도구가 없다", installed(toggleRegistry).length === 0, installed(toggleRegistry).join(","));
+	const switching = switchable.toggle("slow", true);
+	await untilStarted(toggleEvents);
+	check(
+		"toggle: 비동기 onConfig 가 끝나기 전에는 도구가 보이지 않는다",
+		toggleEvents[0] === "onConfig:start" && installed(toggleRegistry).length === 0,
+		`${JSON.stringify(toggleEvents)} / ${installed(toggleRegistry).join(",")}`
+	);
+	toggled.release();
+	await switching;
+	check(
+		"toggle: onConfig 가 끝난 뒤에 도구가 등록된다",
+		installed(toggleRegistry).join(",") === "slow_tool" && toggleEvents.join(",") === "onConfig:start,onConfig:done",
+		`${installed(toggleRegistry).join(",")} / ${toggleEvents.join(",")}`
+	);
+	check(
+		"toggle: 켠 뒤에는 스위치도 켜진 채로 남는다",
+		(await toggleStore.get("slow")).enabled === 1,
+		JSON.stringify(await toggleStore.get("slow"))
+	);
+
+	// A hook that throws on a switch-on is only logged: the tools are installed anyway.
+	const errors = [];
+	const originalError = console.error;
+	console.error = (...args) => errors.push(args.map((one) => String(one)).join(" "));
+	const throwingRegistry = createRegistry();
+	const throwingStore = new MemoryExtensionStore();
+	await throwingStore.put({ name: "boom", enabled: 0, config: "{}", updated_at: 1 });
+	const throwing = new PackageExtensions({
+		bundled: [
+			{
+				...settingsExtension("boom"),
+				onConfig: () => {
+					throw new Error("bad setting");
+				}
+			}
+		],
+		store: throwingStore,
+		registry: throwingRegistry
+	});
+	let switchRaised = "";
+	try {
+		await throwing.restore();
+		await throwing.toggle("boom", true);
+	} catch (error) {
+		switchRaised = error instanceof Error ? error.message : String(error);
+	} finally {
+		console.error = originalError;
+	}
+	check(
+		"켤 때 onConfig 가 던져도 도구는 설치된다",
+		switchRaised === "" && installed(throwingRegistry).join(",") === "boom_tool",
+		switchRaised === "" ? installed(throwingRegistry).join(",") : switchRaised
+	);
+	check("던진 이유를 로그로 남긴다", errors.some((line) => line.includes("bad setting")), JSON.stringify(errors));
 }
 
 // ── 예전 표에 config 열을 더한다 ───────────────────────────────────────
