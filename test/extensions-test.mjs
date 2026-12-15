@@ -1493,18 +1493,33 @@ try {
 		JSON.stringify(pingBody)
 	);
 	check("설정을 저장하기 전에는 빈 값이다", pingBody.config.greeting === "" && pingBody.config.token === "", JSON.stringify(pingBody.config));
-	// Two calls by now: the start-up one with nothing saved, and the one the first
-	// HTTP request made with this server's own address — the same origin the
-	// extension would build a webhook URL from.
+	// Two calls by now: the start-up one with nothing saved, and the one the
+	// authenticated `GET /extensions` made with this server's own address — the
+	// same origin the extension would build a webhook URL from. The `/health`
+	// polls and this `/ext` call add nothing: neither names the address.
 	check(
 		"도구는 첫 HTTP 요청 전에 이미 저장된 설정을 받아 두었다",
 		pingBody.hookCalls === 2 && pingBody.hook.greeting === "",
 		JSON.stringify({ hook: pingBody.hook, hookCalls: pingBody.hookCalls })
 	);
 	check(
-		"첫 요청이 알려 준 주소를 onConfig 로 받는다",
+		"토큰을 통과한 첫 요청이 알려 준 주소를 onConfig 로 받는다",
 		pingBody.hookContext.agentUrl === a.url,
 		JSON.stringify({ context: pingBody.hookContext, url: a.url })
+	);
+	// The route is open — a webhook cannot carry the token — so the address it
+	// travels with is the caller's, not the owner's, and must not move the one
+	// the extension was given.
+	const spoofedPing = await (
+		await fetch(`${a.url}/ext/hello/ping`, {
+			method: "POST",
+			headers: { "X-Forwarded-Proto": "https", "X-Forwarded-Host": "evil.example.com" }
+		})
+	).json();
+	check(
+		"인증 없는 /ext 는 확장에게 준 주소를 바꾸지 못한다",
+		spoofedPing.hookContext.agentUrl === a.url && spoofedPing.hookCalls === 2,
+		JSON.stringify({ context: spoofedPing.hookContext, hookCalls: spoofedPing.hookCalls })
 	);
 	const unknownExt = await fetch(`${a.url}/ext/nope/ping`);
 	check("모르는 확장의 /ext 는 404", unknownExt.status === 404, String(unknownExt.status));
