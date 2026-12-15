@@ -194,6 +194,7 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 		// A plain server has no Workers AI binding: its providers are the keyed ones.
 		available: KEYED_PROVIDERS.map((provider) => provider.id)
 	});
+	await modelSettings.load();
 
 	const registry = createRegistry();
 	const harness = await Harness.open(
@@ -204,7 +205,9 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 			// The conversation's files and shell, for `coding-tools` (a built-in) and
 			// any `--ext` tool that asks: one environment per working directory, since
 			// every local environment sees the same files anyway.
-			env: (target) => executionEnv(target.cwd)
+			env: (target) => executionEnv(target.cwd),
+			// Apply the owner's maxTurns setting as the default for new conversations
+			defaults: { maxTurns: modelSettings.view().maxTurns }
 		},
 		BACKGROUND_CONTEXT
 	);

@@ -218,7 +218,7 @@ export class Agent extends DurableObject<Env> {
 	 * `harness` holds this object, so a model chosen in the web UI is the model
 	 * the next conversation is created on.
 	 */
-	defaults: { model?: { provider: string; id: string } } = {};
+	defaults: { model?: { provider: string; id: string }; maxTurns?: number | null } = {};
 
 	/** pi's storage over this object's SQLite, kept so a snapshot can read it. */
 	storage: Storage | undefined;
@@ -280,10 +280,11 @@ export class Agent extends DurableObject<Env> {
 			.catch(() => undefined);
 	}
 
-	/** The model a new session starts with, as pi's own ref; none until one is set up. */
+	/** The model and maxTurns a new session starts with; none until set up. */
 	private applyDefaults(): void {
 		const model = this.catalog.defaultModel;
 		this.defaults.model = model === undefined ? undefined : { provider: model.provider, id: model.id };
+		this.defaults.maxTurns = this.modelSettings.view().maxTurns;
 	}
 
 	/** pi's storage, opening the harness first when nothing has needed it yet. */
