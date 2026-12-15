@@ -4,6 +4,7 @@
 //  - PackageExtensions: 처음 실린 확장은 켜진 채 설치되고, 토글은 저장되어 재시작 뒤에도 남는다.
 //  - onConfig: 설치·토글·설정 저장 때 확장의 도구들도 저장된 설정을 받고, 꺼진 동안에는 받지 않는다.
 //  - onConfig 순서: 도구는 비동기 onConfig 가 끝난 뒤에야 레지스트리에 보인다.
+//  - onConfig 경합: 그 훅을 기다리는 동안 확장을 끄면, 훅이 끝나도 도구가 다시 올라오지 않는다.
 //  - GET /extensions: 패키지 확장과 MCP 서버가 `kind` 로 구분된 한 목록으로 온다.
 //  - /_export → /_import: 확장 스위치가 스냅샷을 따라 옮겨진다(이미 있으면 건너뛴다).
 //  - CLI --ext: 두 번 주면 배열이고, 생성한 엔트리가 확장을 런타임에 넘긴다(그리고 specifier 도 남긴다).
@@ -635,6 +636,113 @@ function installed(registry) {
 		switchRaised === "" ? installed(throwingRegistry).join(",") : switchRaised
 	);
 	check("던진 이유를 로그로 남긴다", errors.some((line) => line.includes("bad setting")), JSON.stringify(errors));
+}
+
+// ── onConfig 를 기다리는 동안 끄면 도구가 돌아오지 않는다 ───────────────
+// A switch-off that lands while the hook is still running is the later choice: the
+// install that follows the hook must not put the tools back on the model's list.
+{
+	/** Wait until the hook has been entered, so the switch-off lands in the middle of the call. */
+	const untilHook = async (events) => {
+		for (let tries = 0; tries < 500 && events.length === 0; tries += 1) await sleep(1);
+	};
+
+	// toggle(name, true) held open by the hook, and the owner turns it off meanwhile.
+	setBundledExtensions([], []);
+	const turnRegistry = createRegistry();
+	const turnStore = new MemoryExtensionStore();
+	await turnStore.put({ name: "slow", enabled: 0, config: "{}", updated_at: 1 });
+	const turnEvents = [];
+	let releaseTurn;
+	const turnGate = new Promise((settle) => {
+		releaseTurn = settle;
+	});
+	const turning = new PackageExtensions({
+		bundled: [
+			{
+				...settingsExtension("slow"),
+				onConfig: async () => {
+					turnEvents.push("onConfig:start");
+					await turnGate;
+					turnEvents.push("onConfig:done");
+				}
+			}
+		],
+		store: turnStore,
+		registry: turnRegistry
+	});
+	await turning.restore();
+	const turningOn = turning.toggle("slow", true);
+	await untilHook(turnEvents);
+	await turning.toggle("slow", false);
+	releaseTurn();
+	await turningOn;
+	check(
+		"toggle 경합: 켜는 훅을 기다리는 동안 끄면 훅이 끝나도 도구가 돌아오지 않는다",
+		installed(turnRegistry).length === 0 && turnEvents.join(",") === "onConfig:start,onConfig:done",
+		`${installed(turnRegistry).join(",")} / ${turnEvents.join(",")}`
+	);
+	check(
+		"toggle 경합: 스위치는 꺼진 채로 남는다",
+		(await turning.state()).find((one) => one.name === "slow").enabled === false &&
+			(await turnStore.get("slow")).enabled === 0,
+		JSON.stringify(await turnStore.get("slow"))
+	);
+
+	// setConfig() held open by the hook, and the owner turns the extension off meanwhile:
+	// the tools stay down instead of coming back behind the switch.
+	const saveRegistry = createRegistry();
+	const saveStore = new MemoryExtensionStore();
+	const saveEvents = [];
+	let releasedSave;
+	const saveGate = new Promise((settle) => {
+		releasedSave = settle;
+	});
+	let saveCalls = 0;
+	const saving = new PackageExtensions({
+		bundled: [
+			{
+				...settingsExtension("slow"),
+				onConfig: async () => {
+					saveCalls += 1;
+					// The start-up restore has nothing to wait for; the save is the one held open.
+					if (saveCalls === 1) return;
+					saveEvents.push("onConfig:start");
+					await saveGate;
+					saveEvents.push("onConfig:done");
+				}
+			}
+		],
+		store: saveStore,
+		registry: saveRegistry
+	});
+	await saving.restore();
+	check(
+		"setConfig 경합: 시작할 때는 도구가 올라와 있다",
+		installed(saveRegistry).join(",") === "slow_tool",
+		installed(saveRegistry).join(",")
+	);
+	const savingPending = saving.setConfig("slow", { channel: "#dev" });
+	await untilHook(saveEvents);
+	check(
+		"setConfig 경합: 저장하는 동안 도구가 내려가 있다",
+		installed(saveRegistry).length === 0,
+		installed(saveRegistry).join(",")
+	);
+	await saving.toggle("slow", false);
+	releasedSave();
+	await savingPending;
+	check(
+		"setConfig 경합: 저장을 기다리는 동안 끄면 훅이 끝나도 도구가 다시 올라오지 않는다",
+		installed(saveRegistry).length === 0 && saveEvents.join(",") === "onConfig:start,onConfig:done",
+		`${installed(saveRegistry).join(",")} / ${saveEvents.join(",")}`
+	);
+	const savedWhileOff = await saveStore.get("slow");
+	check(
+		"setConfig 경합: 스위치는 꺼진 채로 남고 저장한 값은 남는다",
+		savedWhileOff.enabled === 0 && savedWhileOff.config.includes("#dev"),
+		JSON.stringify(savedWhileOff)
+	);
 }
 
 // ── 예전 표에 config 열을 더한다 ───────────────────────────────────────

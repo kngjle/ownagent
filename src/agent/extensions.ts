@@ -98,7 +98,9 @@ export interface OwnExtension extends Extension {
 	 * install waits for the hook whether it comes from a start-up restore or a
 	 * switch turned on. A save while the extension is on is gated the same way:
 	 * the tools are uninstalled for the length of the hook and installed again
-	 * once it settles.
+	 * once it settles. Every install that follows a hook reads the switch row
+	 * again first, so turning the extension off while the hook is still running
+	 * is the choice that stands: its tools stay down when the hook ends.
 	 *
 	 * A hook that throws is logged and does not stop the other extensions from
 	 * loading or the owner from saving. An extension that reads its settings from
@@ -405,12 +407,13 @@ export class PackageExtensions {
 				}
 				await this.store.put({ name, enabled: 1, config: extensionConfigText(undefined), updated_at: Date.now() });
 				await this.notifyConfig(entry.extension);
-				this.registry.install(entry.extension);
+				if (await this.enabled(name)) this.registry.install(entry.extension);
 				continue;
 			}
 			if (row.enabled === 1) {
 				await this.notifyConfig(entry.extension);
-				this.registry.install(entry.extension);
+				// The row is read again, the way every install after a hook is: see `toggle()`.
+				if (await this.enabled(name)) this.registry.install(entry.extension);
 			} else this.registry.uninstall(entry.extension);
 		}
 	}
@@ -473,7 +476,8 @@ export class PackageExtensions {
 	 * after it settles, so a turn running while the hook rebuilds a client or a
 	 * key cannot call a tool against the old settings or a half-built one. The row
 	 * is already written, so the switch reads on throughout, and a hook that
-	 * throws is logged like everywhere else — the tools come back either way.
+	 * throws is logged like everywhere else — the tools come back either way, unless
+	 * the extension was switched off while the hook ran, which leaves them down.
 	 */
 	async setConfig(name: string, patch: Readonly<Record<string, string>>): Promise<PackageExtensionInfo[]> {
 		const extension = this.require(name);
@@ -500,7 +504,9 @@ export class PackageExtensions {
 			try {
 				await this.notifyConfig(extension);
 			} finally {
-				this.registry.install(extension);
+				// An owner who switched the extension off while the hook ran made the later
+				// choice, so the tools stay down rather than going back up behind it.
+				if (await this.enabled(name)) this.registry.install(extension);
 			}
 		}
 		return this.state();
@@ -524,7 +530,10 @@ export class PackageExtensions {
 		});
 		if (enabled) {
 			await this.notifyConfig(extension);
-			this.registry.install(extension);
+			// Reading the row again is what keeps a switch-off that arrived while the hook
+			// ran from being undone: its uninstall is the last word, and the tools do not
+			// come back for an extension the owner has already turned off.
+			if (await this.enabled(name)) this.registry.install(extension);
 		} else this.registry.uninstall(extension);
 		return this.state();
 	}
