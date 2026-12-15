@@ -103,7 +103,9 @@ export interface AgentApi {
 	/**
 	 * Record the origin a request reached the agent on, before the request's work
 	 * runs: a package extension is told it as `context.agentUrl` (`extensions.ts`),
-	 * because where the agent answers is nothing it can know at build time.
+	 * because where the agent answers is nothing it can know at build time. The
+	 * routes call it once a request is past the token gate, so the address is the
+	 * owner's and never an unauthenticated caller's.
 	 *
 	 * Optional: a runtime that hands the agent no extensions leaves it out, and
 	 * so does a test that only needs routes.
@@ -345,14 +347,6 @@ export async function handle(
 		url.pathname === "/mcp" ||
 		url.pathname.startsWith("/mcp/");
 
-	// Where the request reached the agent is part of what a package extension may
-	// need (the webhook URL it registers, a link it writes), so the agent records
-	// it before any of the request's work runs — a turn that starts before the
-	// address is known would run without it. The page, the health check and the
-	// preflight are not a caller the agent answers, and are left out; the page's
-	// own calls (`/models`, `/threads`) come through here like any other.
-	if (extension !== undefined || guarded) await agent.observeUrl?.(requestOrigin(request));
-
 	if (url.pathname === "/" && request.method === "GET") {
 		return new Response(page(env.AGENT_NAME?.trim() || "OwnAgent"), {
 			headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" }
@@ -376,6 +370,22 @@ export async function handle(
 	if (guarded && !(await authorized(request, env))) {
 		return unauthorized();
 	}
+
+	// Where the request reached the agent is part of what a package extension may
+	// need (the webhook URL it registers, a link it writes), so the agent records
+	// it before any of the request's work runs — a turn that starts before the
+	// address is known would run without it. The page, the health check and the
+	// preflight are not a caller the agent answers, and are left out; the page's
+	// own calls (`/models`, `/threads`) come through here like any other.
+	//
+	// Only a route that got past the token gate records it, and an extension's own
+	// route never does: the address is handed to the extensions, so the caller
+	// that names it has to be the owner. A request without the token has already
+	// been answered 401 above and leaves the address as it was, and `/ext/<name>`
+	// — open, because a webhook sender cannot carry the owner's token — cannot
+	// move it either. With no `AUTH_TOKEN` there is no gate to pass, and every
+	// request that reaches a route records its address as before.
+	if (guarded) await agent.observeUrl?.(requestOrigin(request));
 
 	if (url.pathname === "/models" && request.method === "GET") {
 		return Response.json(await agent.modelList());

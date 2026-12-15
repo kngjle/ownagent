@@ -428,13 +428,16 @@ export default {
   compile error; one that arrives anyway from JavaScript is logged and its promise dropped, never
   waited on. A hook that throws is logged and costs neither the other extensions, the install nor
   the save.
-- `context.agentUrl` is where the agent is: the origin the last request reached it on
-  (`https://myagent.xxx.workers.dev`), or what `X-Forwarded-Proto` and `X-Forwarded-Host` say when it
-  sits behind a reverse proxy — the address a webhook URL or a link is built from, which nothing in
-  the build can know. It is absent until a request has arrived (a start-up restore has no address
-  yet), a local call (`http://127.0.0.1:8787`) never takes the place of a public one, and it is
-  handed over like the settings: with the install, on a save, and when the address itself changes.
-  A hook that wants only the settings takes one parameter and is unchanged.
+- `context.agentUrl` is where the agent is: the origin the last request through the token gate reached
+  it on (`https://myagent.xxx.workers.dev`), or what `X-Forwarded-Proto` and `X-Forwarded-Host` say
+  when it sits behind a reverse proxy — the address a webhook URL or a link is built from, which
+  nothing in the build can know. Only such a request names it: one without the token answers 401 as
+  before and leaves it alone, and so does a call into your own `/ext/<name>` route, which is open to
+  whoever your signature check lets in — the address stays the owner's. It is absent until a request
+  has arrived (a start-up restore has no address yet), a local call (`http://127.0.0.1:8787`) never
+  takes the place of a public one, and it is handed over like the settings: with the install, on a
+  save, and when the address itself changes. A hook that wants only the settings takes one parameter
+  and is unchanged.
 - `ctx.run()` puts a message on a thread and returns `{ threadId, status, text, reason?, model? }` —
   the same thread mapping and model choice `POST /run` uses: the default model and the keys saved in
   the web UI, so an extension or a Slack message runs on what the owner set up in the browser.

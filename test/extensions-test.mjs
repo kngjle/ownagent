@@ -877,14 +877,16 @@ function installed(registry) {
 	});
 	await chainAgent.restoreExtensions();
 	// Only what this route needs: the origin recording is what is under test, and
-	// `/threads` records it before the token gate turns the call away.
-	const chainApi = { observeUrl: (url) => chainAgent.observeUrl(url) };
+	// `/threads` records it once the call is past the token gate.
+	const chainApi = { observeUrl: (url) => chainAgent.observeUrl(url), listThreads: () => chainAgent.listThreads() };
 	const chainOwnership = { export: async () => ({}), import: async () => ({}) };
+	const chainEnv = { AUTH_TOKEN: "t" };
+	const chainAuth = { Authorization: "Bearer t" };
 	await handle(
 		new Request("http://localhost:8787/threads", {
-			headers: { "x-forwarded-proto": "https", "x-forwarded-host": "assist.example.com" }
+			headers: { ...chainAuth, "x-forwarded-proto": "https", "x-forwarded-host": "assist.example.com" }
 		}),
-		{ AUTH_TOKEN: "t" },
+		chainEnv,
 		chainApi,
 		chainOwnership
 	);
@@ -892,6 +894,23 @@ function installed(registry) {
 		"handle 이 리버스 프록시 뒤의 공개 주소를 확장에 준다",
 		chainHeard.at(-1)?.context.agentUrl === "https://assist.example.com",
 		JSON.stringify(chainHeard.map((call) => call.context.agentUrl))
+	);
+
+	// The same request without the token: turned away, and the extension is never
+	// told the address that request named as `context.agentUrl`.
+	const heardBefore = chainHeard.length;
+	const refused = await handle(
+		new Request("http://localhost:8787/threads", {
+			headers: { "x-forwarded-proto": "https", "x-forwarded-host": "evil.example.com" }
+		}),
+		chainEnv,
+		chainApi,
+		chainOwnership
+	);
+	check(
+		"토큰 없는 요청은 onConfig 를 부르지 않는다",
+		refused.status === 401 && chainHeard.length === heardBefore,
+		`${refused.status} ${JSON.stringify(chainHeard.map((call) => call.context.agentUrl))}`
 	);
 }
 

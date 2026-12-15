@@ -47,7 +47,7 @@ import { PROVIDER_IDS } from "../agent/models.ts";
 import { ModelCatalog } from "../agent/registry.ts";
 import { ModelSettings, SqlSettingsStore, type ProviderChange, type SettingsView } from "../agent/settings.ts";
 import { exportSnapshot, importSnapshot, type ImportResult, type Snapshot } from "../agent/ownership.ts";
-import { CORS, handle, requestOrigin, type AcceptedRun, type AgentApi, type OwnershipApi, type ThreadHistory, type ThreadInfo, type ThreadRunFailure } from "../agent/routes.ts";
+import { CORS, handle, type AcceptedRun, type AgentApi, type OwnershipApi, type ThreadHistory, type ThreadInfo, type ThreadRunFailure } from "../agent/routes.ts";
 
 export interface Env {
 	/** Workers AI binding: the models run on it, so no API key is needed. */
@@ -475,11 +475,11 @@ export class Agent extends DurableObject<Env> {
 		}
 		const extension = extensionPath(url.pathname);
 		if (extension !== undefined) {
-			// This one arrives as it was sent, so its origin is the caller's: an
-			// extension's webhook URL is built from it. The routes above record it
-			// in the worker (`handle()`), but an extension's own route comes
-			// straight here and would otherwise not be seen.
-			await this.agent.observeUrl(requestOrigin(request));
+			// This one arrives as it was sent, so its origin is the caller's — a
+			// webhook sender, whoever the extension lets in — and not the owner's.
+			// The address the extensions are handed is recorded in the worker
+			// (`handle()`, past the token gate), so nothing here records one: an
+			// open route that could would let anyone choose it.
 			return this.agent.extensionRequest(extension.name, request, extension.subpath, {
 				waitUntil: (promise) => this.background(promise)
 			});

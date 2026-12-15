@@ -10,6 +10,8 @@
 //  - `/run`·`/threads`·`/health` 의 응답 코드.
 //  - `requestOrigin`: 프록시 헤더(`X-Forwarded-Proto`/`Host`)가 요청 자신의 주소를 이기고,
 //    라우트가 그 주소를 `observeUrl` 로 에이전트에 먼저 알린다(헬스체크·프리플라이트 제외).
+//    그 주소는 토큰을 통과한 요청만 알린다: 토큰 없는 요청과 인증 없는 `/ext/<name>` 은
+//    401·정상 응답으로 답할 뿐 주소를 바꾸지 못한다(`X-Forwarded-Host` 스푸핑 방지).
 import {
 	AgUiStream,
 	agUiMessages,
@@ -749,6 +751,87 @@ check("프리플라이트는 204", preflight.status === 204, String(preflight.st
 	await handle(new Request("https://a/run", { method: "OPTIONS" }), env, watcher, ownership);
 	await handle(new Request("https://a/nope"), env, watcher, ownership);
 	check("헬스체크·프리플라이트·모르는 경로는 주소를 알리지 않는다", seen.length === 2, JSON.stringify(seen));
+
+	// ── 주소는 토큰을 통과한 요청만 정한다 ─────────────────────────────
+	// `X-Forwarded-Host` is what a stranger would set to point an extension's
+	// webhook URL or written link at a host of their choosing.
+	const spoof = { "x-forwarded-proto": "https", "x-forwarded-host": "evil.example.com" };
+	const spoofModels = await handle(new Request("https://a/models", { headers: spoof }), env, watcher, ownership);
+	check("토큰 없는 /models 는 401", spoofModels.status === 401, String(spoofModels.status));
+	check("토큰 없는 /models 는 주소를 알리지 않는다", seen.length === 2, JSON.stringify(seen));
+
+	const spoofRun = await handle(
+		new Request("https://a/run", {
+			method: "POST",
+			headers: { ...spoof, "content-type": "application/json" },
+			body: JSON.stringify({ threadId: "t1", runId: "r1", messages: [{ role: "user", content: "안녕" }] })
+		}),
+		env,
+		watcher,
+		ownership
+	);
+	check(
+		"토큰 없는 /run 은 401 이고 주소를 알리지 않는다",
+		spoofRun.status === 401 && seen.length === 2,
+		`${spoofRun.status} ${JSON.stringify(seen)}`
+	);
+
+	const spoofThreads = await handle(new Request("https://a/threads", { headers: spoof }), env, watcher, ownership);
+	check(
+		"토큰 없는 /threads 도 주소를 알리지 않는다",
+		spoofThreads.status === 401 && seen.length === 2,
+		`${spoofThreads.status} ${JSON.stringify(seen)}`
+	);
+
+	// An extension's own route is open on purpose — a webhook sender cannot carry
+	// the token — so the request reaches the extension untouched and names no
+	// address: the agent's address is the owner's, not a caller's.
+	const served = [];
+	const extensions = {
+		serve: async (name, request, subpath) => {
+			served.push({ name, subpath, host: request.headers.get("x-forwarded-host") });
+			return Response.json({ ok: true });
+		}
+	};
+	const extSpoof = await handle(
+		new Request("http://localhost:8787/ext/hello/hook", { method: "POST", headers: spoof }),
+		env,
+		watcher,
+		ownership,
+		extensions
+	);
+	check(
+		"/ext 요청은 확장에 그대로 가고 주소는 그대로다",
+		extSpoof.ok && served.length === 1 && served[0].name === "hello" && served[0].subpath === "/hook" && seen.length === 2,
+		JSON.stringify({ served, seen })
+	);
+
+	// Past the gate the address is the owner's, and the newest one an owner's
+	// request showed is what the extensions get.
+	const ownerCall = await handle(
+		new Request("https://a/models", {
+			headers: { ...auth, "x-forwarded-proto": "https", "x-forwarded-host": "real.example.com" }
+		}),
+		env,
+		watcher,
+		ownership
+	);
+	check(
+		"토큰이 있는 요청은 주소를 갱신한다",
+		ownerCall.ok && seen.at(-1) === "https://real.example.com" && seen.length === 3,
+		JSON.stringify(seen)
+	);
+
+	// `npm run dev` has no `AUTH_TOKEN`: there is no gate to pass, so a request
+	// reaching a route records its address exactly as before.
+	const devSeen = [];
+	const devWatcher = { ...agent, observeUrl: async (url) => devSeen.push(url) };
+	const devModels = await handle(new Request("http://localhost:8787/models", { headers: spoof }), {}, devWatcher, ownership);
+	check(
+		"AUTH_TOKEN 이 없으면 주소를 그대로 기록한다",
+		devModels.ok && devSeen.length === 1 && devSeen[0] === "https://evil.example.com",
+		JSON.stringify(devSeen)
+	);
 }
 
 console.log(`\n${passed} 통과, ${failures.length} 실패`);

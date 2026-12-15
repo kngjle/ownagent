@@ -56,13 +56,18 @@ export interface ExtensionConfigField {
 export interface ExtensionConfigContext {
 	/**
 	 * The origin the agent answered a request on — `https://assist.example.com`,
-	 * no trailing slash — as the last caller showed it: the request's own origin,
-	 * or the `X-Forwarded-Proto`/`X-Forwarded-Host` a reverse proxy put in front
-	 * of it (`requestOrigin()` in `routes.ts`).
+	 * no trailing slash — as the last request past the token gate showed it: the
+	 * request's own origin, or the `X-Forwarded-Proto`/`X-Forwarded-Host` a
+	 * reverse proxy put in front of it (`requestOrigin()` in `routes.ts`).
 	 *
-	 * Absent until a request has arrived — a start-up restore knows no address
-	 * yet — and the box's own `localhost` never takes the place of a public
-	 * address a real caller showed.
+	 * Only such a request names it: an unauthenticated one and an extension's own
+	 * `/ext/<name>` route — open to a webhook sender that cannot carry the token —
+	 * answer as they always did and leave the address alone, so the address is the
+	 * owner's and not a stranger's.
+	 *
+	 * Absent until such a request has arrived — a start-up restore knows no
+	 * address yet — and the box's own `localhost` never takes the place of a
+	 * public address a real caller showed.
 	 *
 	 * It is what an extension cannot know at build time but needs to say: the
 	 * webhook URL it registers with Slack, the link it puts in a message.
@@ -473,10 +478,10 @@ export class PackageExtensions {
 	 *
 	 * An extension cannot know at build time where its agent will answer, but a
 	 * webhook URL it registers or a link it writes needs it, so this is where the
-	 * address becomes known: `routes.ts` calls it with each request's origin
-	 * before the request's work runs, and the extensions already on hear it
-	 * through `onConfig` — the same hook that hands them their settings, with the
-	 * settings they already have.
+	 * address becomes known: `routes.ts` calls it with the origin of a request
+	 * that got past the token gate, before the request's work runs, and the
+	 * extensions already on hear it through `onConfig` — the same hook that hands
+	 * them their settings, with the settings they already have.
 	 *
 	 * The address already recorded changes nothing, and returns without reading
 	 * the switches: every request would otherwise pay for a list it does not
