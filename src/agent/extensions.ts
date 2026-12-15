@@ -496,17 +496,9 @@ export class PackageExtensions {
 	 *
 	 * An extension that is on is told the saved settings at once (`onConfig`); one
 	 * that is off hears them when its switch goes back on, so nothing reads a
-	 * setting the owner changed while its tools were away. The hook is passed the
-	 * saved settings as the store holds them after this write, with the tools left
-	 * exactly where they are: it is synchronous, so no turn runs while they arrive.
-	 *
-	 * The store is read back after the write for that: two saves of the same
-	 * extension can overlap, and a save that hands over its own earlier snapshot
-	 * when its `await`s resume would leave the extension on settings an older save
-	 * wrote after a newer one. Reading back means every save hands over the row
-	 * committed last, whatever order they resume in — no queue, and nothing stale
-	 * to hand over. The same read answers the switch, so a save that crossed a
-	 * switch-off stays quiet.
+	 * setting the owner changed while its tools were away. The hook gets what this
+	 * save wrote, with the tools left exactly where they are: it is synchronous,
+	 * so no turn runs while the values arrive.
 	 */
 	async setConfig(name: string, patch: Readonly<Record<string, string>>): Promise<PackageExtensionInfo[]> {
 		const extension = this.require(name);
@@ -517,24 +509,14 @@ export class PackageExtensions {
 			}
 		}
 		const row = await this.store.get(name);
+		const enabled = row?.enabled ?? 1;
 		const stored = parseExtensionConfig(row?.config);
 		for (const field of extension.config ?? []) {
 			if (Object.prototype.hasOwnProperty.call(patch, field.key)) stored[field.key] = patch[field.key] ?? "";
 			else if (stored[field.key] === undefined) stored[field.key] = "";
 		}
-		await this.store.put({
-			name,
-			enabled: row?.enabled ?? 1,
-			config: extensionConfigText(stored),
-			updated_at: Date.now()
-		});
-		// Hand over what the store holds now rather than `stored`: an overlapping save may
-		// have written after this one, and both must leave the extension on the row
-		// committed last however their `await`s resume.
-		const latest = await this.store.get(name);
-		if (latest !== undefined && latest.enabled !== 0) {
-			this.notifyConfig(extension, declaredConfig(extension, parseExtensionConfig(latest.config)));
-		}
+		await this.store.put({ name, enabled, config: extensionConfigText(stored), updated_at: Date.now() });
+		if (enabled !== 0) this.notifyConfig(extension, declaredConfig(extension, stored));
 		return this.state();
 	}
 
@@ -566,9 +548,9 @@ export class PackageExtensions {
 	 * its `fetch` reads as `ctx.config`.
 	 *
 	 * It is called synchronously, right before the install on the two paths that
-	 * install tools (`restore()`, `toggle()`) and right after a save reads its row
-	 * back (`setConfig()`), so the settings and the tools that read them never have
-	 * a turn between them.
+	 * install tools (`restore()`, `toggle()`) and right after the row is written on
+	 * a save (`setConfig()`), so the settings and the tools that read them never
+	 * have a turn between them.
 	 *
 	 * A hook that throws is logged rather than raised: one extension's bad setting
 	 * must not keep the others from loading at start-up, or take back a save the
