@@ -10,6 +10,7 @@
 //    시작·토글·저장을 그대로 마친다.
 //  - agentUrl: 요청이 보여 준 공개 주소가 onConfig 의 둘째 인자로 가고, 같은 주소는 다시
 //    부르지 않으며, 로컬 헬스체크는 공개 주소를 덮지 않는다(라우트→Agent 까지 확인).
+//    주소를 기록하기 전의 조회가 실패하면 주소는 모른 채로 남아 다음 요청이 다시 읽는다.
 //  - GET /extensions: 패키지 확장과 MCP 서버가 `kind` 로 구분된 한 목록으로 온다.
 //  - /_export → /_import: 확장 스위치가 스냅샷을 따라 옮겨진다(이미 있으면 건너뛴다).
 //  - CLI --ext: 두 번 주면 배열이고, 생성한 엔트리가 확장을 런타임에 넘긴다(그리고 specifier 도 남긴다).
@@ -844,6 +845,90 @@ function installed(registry) {
 			!isLocalOrigin("https://assist.example.com"),
 		JSON.stringify(["localhost", "192.168.0.10", "assist.example.com"].map((host) => isLocalOrigin(host)))
 	);
+
+	// A lookup that fails must leave the address unknown rather than recorded — a
+	// Firestore query that timed out, say. The guarded request that showed it is
+	// answered anyway (`routes.ts` lets the failure go), and the next request to
+	// the same origin reads the switches again instead of returning as already
+	// known.
+	{
+		const memory = new MemoryExtensionStore();
+		let down = false;
+		const flaky = {
+			list: async () => {
+				if (down) throw new Error("extension store is unreachable");
+				return memory.list();
+			},
+			get: (name) => memory.get(name),
+			put: (row) => memory.put(row),
+			delete: (name) => memory.delete(name)
+		};
+		const retried = [];
+		const retrying = new PackageExtensions({
+			bundled: [withContext("retry", retried)],
+			store: flaky,
+			registry: createRegistry()
+		});
+		await retrying.restore();
+		down = true;
+		let failure;
+		try {
+			await retrying.setAgentUrl("https://assist.example.com");
+		} catch (error) {
+			failure = error;
+		}
+		check(
+			"조회가 실패하면 주소를 기록하지 않고 실패를 알린다",
+			failure !== undefined && retried.length === 1 && retried.every((call) => call.context.agentUrl === undefined),
+			`${failure?.message} / ${JSON.stringify(retried.map((call) => call.context.agentUrl))}`
+		);
+		down = false;
+		await retrying.setAgentUrl("https://assist.example.com");
+		check(
+			"같은 주소로 다시 오면 조회를 다시 해서 알려 준다",
+			retried.length === 2 && retried[1].context.agentUrl === "https://assist.example.com",
+			JSON.stringify(retried.map((call) => call.context.agentUrl))
+		);
+		await retrying.setAgentUrl("https://assist.example.com");
+		check("그 뒤 같은 주소는 다시 부르지 않는다", retried.length === 2, JSON.stringify(retried.length));
+	}
+
+	// Two requests can name an address while the first one is still reading the
+	// switches: the address named last is the one handed over, so the hooks never
+	// end on a stale one.
+	{
+		const memory = new MemoryExtensionStore();
+		await memory.put({ name: "moved", enabled: 1, config: JSON.stringify({}), updated_at: 1 });
+		const rows = await memory.list();
+		const gates = [];
+		const held = {
+			list: () => new Promise((resolve) => gates.push(() => resolve(rows))),
+			get: (name) => memory.get(name),
+			put: (row) => memory.put(row),
+			delete: (name) => memory.delete(name)
+		};
+		const movedCalls = [];
+		const moved = new PackageExtensions({
+			bundled: [withContext("moved", movedCalls)],
+			store: held,
+			registry: createRegistry()
+		});
+		const restoring = moved.restore();
+		gates.shift()();
+		await restoring;
+		const firstNamed = moved.setAgentUrl("https://one.example.com");
+		const secondNamed = moved.setAgentUrl("https://two.example.com");
+		// The newer request's lookup comes back first, the older one after it.
+		gates[1]();
+		await secondNamed;
+		gates[0]();
+		await firstNamed;
+		check(
+			"겹친 요청에서는 마지막에 불린 주소만 알려 준다",
+			movedCalls.length === 2 && movedCalls[1].context.agentUrl === "https://two.example.com",
+			JSON.stringify(movedCalls.map((call) => call.context.agentUrl))
+		);
+	}
 
 	// The whole way: a request behind a reverse proxy (its own URL is the proxy's
 	// `localhost:8787`) tells the agent the address callers really use.

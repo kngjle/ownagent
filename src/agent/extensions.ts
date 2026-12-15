@@ -438,6 +438,8 @@ export class PackageExtensions {
 	private readonly registry: Registry;
 	/** The origin the agent last answered a request on; `undefined` until one arrives. */
 	private agentUrl: string | undefined;
+	/** How many requests have named an address; the newest one is the one that lands. */
+	private agentUrlNamed = 0;
 
 	constructor(input: {
 		readonly bundled: readonly OwnExtension[];
@@ -488,16 +490,23 @@ export class PackageExtensions {
 	 * change. A caller on the box itself (`localhost`, `127.0.0.1`, `[::1]`) does
 	 * not take the place of a public address a real caller showed, though it does
 	 * fill in when nothing else has.
+	 *
+	 * The address is recorded only once the switches are in hand, never before:
+	 * a lookup that fails (`store.list()` throwing, a Firestore query that timed
+	 * out) then leaves it unknown, so the next request to that origin reads the
+	 * switches again instead of returning as already known. `routes.ts` treats
+	 * such a failure as the courtesy it is — the request still runs.
 	 */
 	async setAgentUrl(url: string): Promise<void> {
 		if (url === "" || url === this.agentUrl) return;
 		if (isLocalOrigin(url) && this.agentUrl !== undefined && !isLocalOrigin(this.agentUrl)) return;
-		this.agentUrl = url;
+		// A request that arrives while this one waits for the switches names its own
+		// address and takes over: only the address named last hands itself over, so
+		// the hooks see the newest one rather than a stale one after it.
+		const named = ++this.agentUrlNamed;
 		const rows = new Map((await this.store.list()).map((row) => [row.name, row]));
-		// A request that arrived while this one waited may have moved the address:
-		// only the address that is still current hands itself over, so the hooks
-		// see the newest one last rather than a stale one after it.
-		if (this.agentUrl !== url) return;
+		if (named !== this.agentUrlNamed) return;
+		this.agentUrl = url;
 		for (const entry of this.entries) {
 			const row = rows.get(entry.extension.name);
 			// The same reading `restore()` and `state()` use: a `--ext` extension

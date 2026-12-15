@@ -12,6 +12,7 @@
 //    라우트가 그 주소를 `observeUrl` 로 에이전트에 먼저 알린다(헬스체크·프리플라이트 제외).
 //    그 주소는 토큰을 통과한 요청만 알린다: 토큰 없는 요청과 인증 없는 `/ext/<name>` 은
 //    401·정상 응답으로 답할 뿐 주소를 바꾸지 못한다(`X-Forwarded-Host` 스푸핑 방지).
+//    주소를 알리다 실패해도 본래 요청은 그대로 답한다(주소는 모른 채로 남고 다음 요청이 다시 읽는다).
 import {
 	AgUiStream,
 	agUiMessages,
@@ -831,6 +832,39 @@ check("프리플라이트는 204", preflight.status === 204, String(preflight.st
 		"AUTH_TOKEN 이 없으면 주소를 그대로 기록한다",
 		devModels.ok && devSeen.length === 1 && devSeen[0] === "https://evil.example.com",
 		JSON.stringify(devSeen)
+	);
+
+	// The address is a courtesy to the extensions, never part of the answer: a
+	// switch list that cannot be read right now (a Firestore query that timed out)
+	// must not turn a `/models` or a `/run` into a 500. The address stays unknown,
+	// and the next request reads it again.
+	const downAgent = {
+		...agent,
+		observeUrl: async () => {
+			throw new Error("extension store is unreachable");
+		}
+	};
+	const downModels = await handle(new Request("https://a/models", { headers: { ...auth, ...spoof } }), env, downAgent, ownership);
+	const downModelsBody = await downModels.json();
+	check(
+		"주소 조회가 실패해도 /models 는 그대로 답한다",
+		downModels.ok && Array.isArray(downModelsBody.models) && downModelsBody.models.length > 0,
+		`${downModels.status} ${JSON.stringify(downModelsBody).slice(0, 80)}`
+	);
+	const downRun = await handle(
+		new Request("https://a/run", {
+			method: "POST",
+			headers: auth,
+			body: JSON.stringify({ threadId: "t1", runId: "r1", messages: [{ role: "user", content: "안녕" }] })
+		}),
+		env,
+		downAgent,
+		ownership
+	);
+	check(
+		"주소 조회가 실패해도 /run 은 실행된다",
+		downRun.ok && (downRun.headers.get("Content-Type") ?? "").startsWith("text/event-stream"),
+		String(downRun.status)
 	);
 }
 
