@@ -100,11 +100,19 @@ export interface OwnExtension extends Extension {
 	 * runs between the settings and the tools that read them, and a save while
 	 * the extension is on hands them over in place.
 	 *
+	 * It returns nothing, and the return type says so as `undefined` rather than
+	 * `void`: `void` accepts any return value, so `async () => {}` would pass and
+	 * hand the agent a promise it can neither wait for (the install follows in the
+	 * same turn) nor see fail. Write a block body (`onConfig: (config) => { saved =
+	 * config; }`); a hook that returns a promise is a type error, and one that
+	 * arrives anyway — an extension written in JavaScript — is logged and its
+	 * promise swallowed, so it cannot fail as an unhandled rejection.
+	 *
 	 * A hook that throws is logged and does not stop the other extensions from
 	 * loading or the owner from saving. An extension that reads its settings from
 	 * `fetch` alone needs none of this.
 	 */
-	onConfig?: (config: Readonly<Record<string, string>>) => void;
+	onConfig?: (config: Readonly<Record<string, string>>) => undefined;
 	/**
 	 * Answer a request under `/ext/<name>`. The request arrives as it was sent
 	 * (URL, headers and body untouched), because a webhook's signature is over
@@ -261,6 +269,18 @@ function declaredConfig(
 	const config: Record<string, string> = {};
 	for (const field of extension.config ?? []) config[field.key] = stored[field.key] ?? "";
 	return config;
+}
+
+/**
+ * Whether a value is a promise or another thenable — what a synchronous
+ * `onConfig` hook must not return (`notifyConfig()` says so and lets it go).
+ */
+function isThenable(value: unknown): boolean {
+	return (
+		value !== null &&
+		(typeof value === "object" || typeof value === "function") &&
+		typeof (value as { then?: unknown }).then === "function"
+	);
 }
 
 /**
@@ -540,15 +560,32 @@ export class PackageExtensions {
 	 * must not keep the others from loading at start-up, or take back a save the
 	 * owner already made (the row holds the value either way, and the next install
 	 * hands it over again).
+	 *
+	 * A hook that hands back a promise is in the same boat, and is the case the
+	 * return type already rejects: an extension written in JavaScript, or cast past
+	 * that type, can still be async. It is logged, and its promise is swallowed —
+	 * the install has already happened without waiting for it, so a late rejection
+	 * has nobody to reach and would otherwise surface as an unhandled rejection.
 	 */
 	private notifyConfig(extension: OwnExtension, config: Readonly<Record<string, string>>): void {
 		const hook = extension.onConfig;
 		if (hook === undefined) return;
+		const name = JSON.stringify(extension.name);
+		let returned: unknown;
 		try {
-			hook(config);
+			returned = hook(config);
 		} catch (error) {
-			console.error(`package extension ${JSON.stringify(extension.name)} rejected its settings:`, error);
+			console.error(`package extension ${name} rejected its settings:`, error);
+			return;
 		}
+		if (!isThenable(returned)) return;
+		console.error(
+			`package extension ${name} must handle its settings synchronously, but its onConfig hook returned a promise: ` +
+				"the tools were installed without waiting for it."
+		);
+		void Promise.resolve(returned).catch((error: unknown) => {
+			console.error(`package extension ${name} onConfig failed after it returned a promise:`, error);
+		});
 	}
 
 	private require(name: string): OwnExtension {

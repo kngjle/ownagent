@@ -423,7 +423,10 @@ export default {
   turned on) and again when settings are saved while it is on, with the same object `fetch` sees.
   It is synchronous and called right before the tools go on the model's list, so keep it short:
   hold the values in memory, and let a client or a network call wait for the tool's `execute()`.
-  A hook that throws is logged and costs neither the other extensions, the install nor the save.
+  It returns nothing, and its type says so (`=> undefined`, not `void`), so an `async` hook is a
+  compile error; one that arrives anyway from JavaScript is logged and its promise dropped, never
+  waited on. A hook that throws is logged and costs neither the other extensions, the install nor
+  the save.
 - `ctx.run()` puts a message on a thread and returns `{ threadId, status, text, reason?, model? }` —
   the same thread mapping and model choice `POST /run` uses: the default model and the keys saved in
   the web UI, so an extension or a Slack message runs on what the owner set up in the browser.

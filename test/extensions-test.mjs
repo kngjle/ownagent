@@ -4,6 +4,8 @@
 //  - PackageExtensions: 처음 실린 확장은 켜진 채 설치되고, 토글은 저장되어 재시작 뒤에도 남는다.
 //  - onConfig: 설치·토글·설정 저장 때 확장의 도구들도 저장된 설정을 받고, 꺼진 동안에는 받지 않는다.
 //  - onConfig 순서: 동기 훅은 도구를 올리기 직전에 불리고, 설치가 곧바로 이어진다.
+//  - onConfig 동기 계약: 프라미스/thenable 을 돌려주는 훅은 로그로 거부되고, 도구 설치·설정
+//    저장은 그대로 진행되며, 늦은 실패도 unhandled rejection 이 되지 않는다(타입은 test/types).
 //  - GET /extensions: 패키지 확장과 MCP 서버가 `kind` 로 구분된 한 목록으로 온다.
 //  - /_export → /_import: 확장 스위치가 스냅샷을 따라 옮겨진다(이미 있으면 건너뛴다).
 //  - CLI --ext: 두 번 주면 배열이고, 생성한 엔트리가 확장을 런타임에 넘긴다(그리고 specifier 도 남긴다).
@@ -458,6 +460,117 @@ function installed(registry) {
 		installed(boomRegistry).join(",") === "boom_tool",
 		installed(boomRegistry).join(",")
 	);
+}
+
+// ── onConfig 는 동기 전용: 프라미스를 돌려주는 훅은 거부된다 ─────────────
+// The return type is `undefined`, not `void`, so `async () => {}` is a type error
+// (test/types/on-config-sync.ts holds that half, compiled by `npm run check`). An
+// extension written in JavaScript — or cast past the type — can still be async, and
+// the install has already happened without waiting for it: the agent says so, and
+// swallows the promise so a late failure cannot surface as an unhandled rejection.
+{
+	setBundledExtensions([], []);
+	const logged = [];
+	const unhandled = [];
+	const originalError = console.error;
+	const onUnhandled = (reason) => unhandled.push(reason instanceof Error ? reason.message : String(reason));
+	const violations = () => logged.filter((line) => line.includes("must handle its settings synchronously"));
+	console.error = (...args) => logged.push(args.map((one) => String(one)).join(" "));
+	process.on("unhandledRejection", onUnhandled);
+	try {
+		const lateRegistry = createRegistry();
+		const lateStore = new MemoryExtensionStore();
+		const late = new PackageExtensions({
+			bundled: [
+				{
+					...settingsExtension("late"),
+					onConfig: async (config) => {
+						await sleep(5);
+						throw new Error(`bad channel ${JSON.stringify(config.channel)}`);
+					}
+				}
+			],
+			store: lateStore,
+			registry: lateRegistry
+		});
+		let startRaised = "";
+		try {
+			await late.restore();
+		} catch (error) {
+			startRaised = error instanceof Error ? error.message : String(error);
+		}
+		check(
+			"프라미스를 돌려주는 onConfig 는 동기 계약 위반으로 기록된다",
+			violations().length === 1 && violations()[0].includes('"late"'),
+			JSON.stringify(logged)
+		);
+		check(
+			"그래도 도구는 설치되고 시작은 멈추지 않는다",
+			startRaised === "" && installed(lateRegistry).join(",") === "late_tool",
+			`${startRaised} / ${installed(lateRegistry).join(",")}`
+		);
+
+		// The promise settles after the install; its failure is logged, not dropped.
+		await sleep(20);
+		check(
+			"늦게 실패한 프라미스도 로그로 남는다",
+			logged.some((line) => line.includes("onConfig failed after it returned a promise") && line.includes("bad channel")),
+			JSON.stringify(logged)
+		);
+		check("그 실패가 unhandled rejection 이 되지 않는다", unhandled.length === 0, JSON.stringify(unhandled));
+
+		// A save while the extension is on: the row is written and the tools stay put,
+		// with the same thing said about the promise.
+		await late.setConfig("late", { channel: "#ops" });
+		check(
+			"저장할 때도 프라미스 훅은 기록만 되고 설정은 남는다",
+			(await lateStore.get("late")).config.includes("#ops") && installed(lateRegistry).join(",") === "late_tool",
+			`${(await lateStore.get("late")).config} / ${installed(lateRegistry).join(",")}`
+		);
+		check("저장 경로에서도 같은 위반을 한 번 더 남긴다", violations().length === 2, JSON.stringify(violations()));
+		await sleep(20);
+		check("그 저장의 늦은 실패도 unhandled rejection 이 아니다", unhandled.length === 0, JSON.stringify(unhandled));
+
+		// A custom thenable is not a `Promise`, and is rejected just the same.
+		const thenableRegistry = createRegistry();
+		const thenable = new PackageExtensions({
+			bundled: [
+				{
+					...settingsExtension("thenable"),
+					onConfig: () => ({
+						then: (resolve) => resolve()
+					})
+				}
+			],
+			store: new MemoryExtensionStore(),
+			registry: thenableRegistry
+		});
+		await thenable.restore();
+		check(
+			"Promise 가 아닌 thenable 도 같은 계약으로 거부된다",
+			logged.some((line) => line.includes('"thenable"') && line.includes("must handle its settings synchronously")),
+			JSON.stringify(logged)
+		);
+		check("thenable 확장의 도구도 그대로 설치된다", installed(thenableRegistry).join(",") === "thenable_tool", installed(thenableRegistry).join(","));
+
+		// A synchronous hook returning nothing says nothing.
+		const quietRegistry = createRegistry();
+		const quiet = new PackageExtensions({
+			bundled: [{ ...settingsExtension("quiet"), onConfig: () => {} }],
+			store: new MemoryExtensionStore(),
+			registry: quietRegistry
+		});
+		await quiet.restore();
+		check(
+			"동기 훅은 아무 경고도 남기지 않는다",
+			installed(quietRegistry).join(",") === "quiet_tool" && !logged.some((line) => line.includes('"quiet"')),
+			JSON.stringify(logged)
+		);
+		check("그래도 아무것도 unhandled 로 새지 않았다", unhandled.length === 0, JSON.stringify(unhandled));
+	} finally {
+		process.off("unhandledRejection", onUnhandled);
+		console.error = originalError;
+	}
 }
 
 // ── onConfig 는 도구를 올리기 직전에 동기로 불린다 ─────────────────────
