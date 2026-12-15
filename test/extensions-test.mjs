@@ -6,6 +6,8 @@
 //  - onConfig 순서: 동기 훅은 도구를 올리기 직전에 불리고, 설치가 곧바로 이어진다.
 //  - onConfig 동기 계약: 프라미스/thenable 을 돌려주는 훅은 로그로 거부되고, 도구 설치·설정
 //    저장은 그대로 진행되며, 늦은 실패도 unhandled rejection 이 되지 않는다(타입은 test/types).
+//  - onConfig 격리: 돌려준 값의 `then` 을 읽다 던지는 getter 도 훅 실패와 같게 로그만 남기고
+//    시작·토글·저장을 그대로 마친다.
 //  - GET /extensions: 패키지 확장과 MCP 서버가 `kind` 로 구분된 한 목록으로 온다.
 //  - /_export → /_import: 확장 스위치가 스냅샷을 따라 옮겨진다(이미 있으면 건너뛴다).
 //  - CLI --ext: 두 번 주면 배열이고, 생성한 엔트리가 확장을 런타임에 넘긴다(그리고 specifier 도 남긴다).
@@ -569,6 +571,106 @@ function installed(registry) {
 		check("그래도 아무것도 unhandled 로 새지 않았다", unhandled.length === 0, JSON.stringify(unhandled));
 	} finally {
 		process.off("unhandledRejection", onUnhandled);
+		console.error = originalError;
+	}
+}
+
+// ── onConfig 가 돌려준 값의 `then` 이 던져도 격리된다 ────────────────────
+// `isThenable()` reads `then`, and a getter runs the extension's own code there. A
+// throwing getter used to escape `notifyConfig()` — and start-up or a save with it —
+// because only the hook call sat inside the guard. The read is inside it now, so a
+// bad return value is logged like a bad hook and nothing else moves.
+{
+	setBundledExtensions([], []);
+	const logged = [];
+	const originalError = console.error;
+	console.error = (...args) => logged.push(args.map((one) => String(one)).join(" "));
+	/** A hook whose return value throws while its `then` is looked up. */
+	const throwingThen = () => ({
+		get then() {
+			throw new Error("bad then getter");
+		}
+	});
+	const rejections = () => logged.filter((line) => line.includes("rejected its settings"));
+	try {
+		// Start-up: the tools go on as usual and the start does not stop.
+		const startStore = new MemoryExtensionStore();
+		const startRegistry = createRegistry();
+		const starting = new PackageExtensions({
+			bundled: [{ ...settingsExtension("badThen"), onConfig: throwingThen }],
+			store: startStore,
+			registry: startRegistry
+		});
+		let startRaised = "";
+		try {
+			await starting.restore();
+		} catch (error) {
+			startRaised = error instanceof Error ? error.message : String(error);
+		}
+		check(
+			"then 이 던지는 값을 돌려줘도 restore 는 멈추지 않는다",
+			startRaised === "" && installed(startRegistry).join(",") === "badThen_tool",
+			`${startRaised} / ${installed(startRegistry).join(",")}`
+		);
+		check(
+			"그 실패도 훅 실패와 같은 로그로 남는다",
+			rejections().some((line) => line.includes("badThen") && line.includes("bad then getter")),
+			JSON.stringify(logged)
+		);
+
+		// Switching on: the same guard covers `toggle()`.
+		const toggleStore = new MemoryExtensionStore();
+		const toggleRegistry = createRegistry();
+		await toggleStore.put({ name: "badThen", enabled: 0, config: JSON.stringify({ channel: "#dev" }), updated_at: 1 });
+		const switchable = new PackageExtensions({
+			bundled: [{ ...settingsExtension("badThen"), onConfig: throwingThen }],
+			store: toggleStore,
+			registry: toggleRegistry
+		});
+		await switchable.restore();
+		let toggleRaised = "";
+		try {
+			await switchable.toggle("badThen", true);
+		} catch (error) {
+			toggleRaised = error instanceof Error ? error.message : String(error);
+		}
+		check(
+			"then 이 던져도 toggle 은 도구를 그대로 올린다",
+			toggleRaised === "" && installed(toggleRegistry).join(",") === "badThen_tool",
+			`${toggleRaised} / ${installed(toggleRegistry).join(",")}`
+		);
+
+		// Saving: what the owner sent stays in the row.
+		const saveStore = new MemoryExtensionStore();
+		const saveRegistry = createRegistry();
+		const saving = new PackageExtensions({
+			bundled: [{ ...settingsExtension("badThen"), onConfig: throwingThen }],
+			store: saveStore,
+			registry: saveRegistry
+		});
+		await saving.restore();
+		let saveRaised = "";
+		try {
+			await saving.setConfig("badThen", { channel: "#ops" });
+		} catch (error) {
+			saveRaised = error instanceof Error ? error.message : String(error);
+		}
+		check(
+			"then 이 던져도 setConfig 는 설정을 저장하고 도구를 그대로 둔다",
+			saveRaised === "" && (await saveStore.get("badThen")).config.includes("#ops") && installed(saveRegistry).join(",") === "badThen_tool",
+			`${saveRaised} / ${(await saveStore.get("badThen")).config} / ${installed(saveRegistry).join(",")}`
+		);
+		check(
+			"세 경로 모두 같은 훅 실패 하나씩만 남긴다",
+			rejections().length === 4,
+			JSON.stringify(rejections())
+		);
+		check(
+			"동기 계약 위반 경고를 대신 남기지 않는다",
+			!logged.some((line) => line.includes("must handle its settings synchronously")),
+			JSON.stringify(logged)
+		);
+	} finally {
 		console.error = originalError;
 	}
 }

@@ -274,6 +274,9 @@ function declaredConfig(
 /**
  * Whether a value is a promise or another thenable — what a synchronous
  * `onConfig` hook must not return (`notifyConfig()` says so and lets it go).
+ *
+ * Reading `then` runs the extension's own code when it is a getter, so this can
+ * throw; `notifyConfig()` calls it inside the guard around the hook.
  */
 function isThenable(value: unknown): boolean {
 	return (
@@ -562,26 +565,30 @@ export class PackageExtensions {
 	 * that type, can still be async. It is logged, and its promise is swallowed —
 	 * the install has already happened without waiting for it, so a late rejection
 	 * has nobody to reach and would otherwise surface as an unhandled rejection.
+	 *
+	 * Reading the returned value is inside the same guard as the call, because that
+	 * read can throw too: a `then` written as a getter (`get then() { throw … }`)
+	 * fails while it is being looked up, before anything could be swallowed. It is
+	 * logged as a rejected hook, so no returned value leaves this method as an
+	 * exception.
 	 */
 	private notifyConfig(extension: OwnExtension, config: Readonly<Record<string, string>>): void {
 		const hook = extension.onConfig;
 		if (hook === undefined) return;
 		const name = JSON.stringify(extension.name);
-		let returned: unknown;
 		try {
-			returned = hook(config);
+			const returned = hook(config);
+			if (!isThenable(returned)) return;
+			console.error(
+				`package extension ${name} must handle its settings synchronously, but its onConfig hook returned a promise: ` +
+					"the tools were installed without waiting for it."
+			);
+			void Promise.resolve(returned).catch((error: unknown) => {
+				console.error(`package extension ${name} onConfig failed after it returned a promise:`, error);
+			});
 		} catch (error) {
 			console.error(`package extension ${name} rejected its settings:`, error);
-			return;
 		}
-		if (!isThenable(returned)) return;
-		console.error(
-			`package extension ${name} must handle its settings synchronously, but its onConfig hook returned a promise: ` +
-				"the tools were installed without waiting for it."
-		);
-		void Promise.resolve(returned).catch((error: unknown) => {
-			console.error(`package extension ${name} onConfig failed after it returned a promise:`, error);
-		});
 	}
 
 	private require(name: string): OwnExtension {
