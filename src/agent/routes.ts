@@ -100,6 +100,15 @@ export interface AgentApi {
 	listThreads(): Promise<ThreadInfo[]>;
 	/** `GET /extensions`: the bundled package extensions and the MCP servers, as one list. */
 	extensionsState(): Promise<ExtensionsState>;
+	/**
+	 * Record the origin a request reached the agent on, before the request's work
+	 * runs: a package extension is told it as `context.agentUrl` (`extensions.ts`),
+	 * because where the agent answers is nothing it can know at build time.
+	 *
+	 * Optional: a runtime that hands the agent no extensions leaves it out, and
+	 * so does a test that only needs routes.
+	 */
+	observeUrl?(url: string): Promise<void> | void;
 	/** `POST /extensions/:name/toggle`: switch one bundled package extension. */
 	toggleExtension(name: string, enabled: boolean): Promise<ExtensionsState>;
 	/** `POST /extensions/:name/config`: save one bundled package extension's settings. */
@@ -253,6 +262,35 @@ function wantsStream(request: Request): boolean {
 	return (request.headers.get("Accept") ?? "").toLowerCase().includes("text/event-stream");
 }
 
+/** The first value of a header a proxy may have joined with commas. */
+function firstHeaderValue(header: string | null): string {
+	return (header ?? "").split(",")[0]?.trim() ?? "";
+}
+
+/**
+ * The origin a request reached the agent on — `https://assist.example.com`, with
+ * no path and no trailing slash — which is what a package extension registers a
+ * webhook at and writes a link from.
+ *
+ * Behind a reverse proxy the request's own URL is the address the proxy
+ * forwarded to (`http://localhost:8787`), so `X-Forwarded-Proto` and
+ * `X-Forwarded-Host` win when both are there and the protocol is one this agent
+ * answers on. A proxy that sets neither leaves the request's own origin, which
+ * is the public one on a Worker and on a server called directly.
+ */
+export function requestOrigin(request: Request): string {
+	const proto = firstHeaderValue(request.headers.get("x-forwarded-proto")).toLowerCase();
+	const host = firstHeaderValue(request.headers.get("x-forwarded-host"));
+	if (host !== "" && (proto === "http" || proto === "https")) {
+		try {
+			return new URL(`${proto}://${host}`).origin;
+		} catch {
+			// A host no URL will take is not an address: the request's own origin is.
+		}
+	}
+	return new URL(request.url).origin;
+}
+
 /**
  * Whether a request asks to be answered at once, with the run continuing in the
  * background: `Accept: application/json`. A request that names no `Accept` keeps
@@ -284,30 +322,11 @@ export async function handle(
 		return new Response(null, { status: 204 });
 	}
 
-	if (url.pathname === "/" && request.method === "GET") {
-		return new Response(page(env.AGENT_NAME?.trim() || "OwnAgent"), {
-			headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" }
-		});
-	}
-
-	if (url.pathname === "/health") {
-		return Response.json({ ok: true });
-	}
-
 	// A package extension's own routes (`/ext/<name>/...`) are answered before
 	// the token gate and are not behind it: a webhook sender — Slack, a form, a
 	// cron pinger — verifies its own signature and cannot carry the owner's
 	// token. The extension judges the caller; the agent only finds it.
 	const extension = extensionPath(url.pathname);
-	if (extension !== undefined) {
-		if (extensions === undefined) {
-			return Response.json(
-				{ error: `no package extension ${JSON.stringify(extension.name)}` },
-				{ status: 404 }
-			);
-		}
-		return extensions.serve(extension.name, request, extension.subpath);
-	}
 
 	// Past the page, the health check, the preflight and the extensions' own
 	// routes, every route is the owner's: without the token they answer 401
@@ -325,6 +344,35 @@ export async function handle(
 		url.pathname.startsWith("/extensions/") ||
 		url.pathname === "/mcp" ||
 		url.pathname.startsWith("/mcp/");
+
+	// Where the request reached the agent is part of what a package extension may
+	// need (the webhook URL it registers, a link it writes), so the agent records
+	// it before any of the request's work runs — a turn that starts before the
+	// address is known would run without it. The page, the health check and the
+	// preflight are not a caller the agent answers, and are left out; the page's
+	// own calls (`/models`, `/threads`) come through here like any other.
+	if (extension !== undefined || guarded) await agent.observeUrl?.(requestOrigin(request));
+
+	if (url.pathname === "/" && request.method === "GET") {
+		return new Response(page(env.AGENT_NAME?.trim() || "OwnAgent"), {
+			headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" }
+		});
+	}
+
+	if (url.pathname === "/health") {
+		return Response.json({ ok: true });
+	}
+
+	if (extension !== undefined) {
+		if (extensions === undefined) {
+			return Response.json(
+				{ error: `no package extension ${JSON.stringify(extension.name)}` },
+				{ status: 404 }
+			);
+		}
+		return extensions.serve(extension.name, request, extension.subpath);
+	}
+
 	if (guarded && !(await authorized(request, env))) {
 		return unauthorized();
 	}

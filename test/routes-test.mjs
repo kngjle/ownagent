@@ -8,6 +8,8 @@
 //  - `GET /threads/:id` 가 실제 대화(user 와 글이 있는 assistant)만, 최근 50개를 준다
 //    — 오래 도구를 부른 턴도 50개 창을 잡아먹지 않고, `?limit` 은 대화 메시지를 센다.
 //  - `/run`·`/threads`·`/health` 의 응답 코드.
+//  - `requestOrigin`: 프록시 헤더(`X-Forwarded-Proto`/`Host`)가 요청 자신의 주소를 이기고,
+//    라우트가 그 주소를 `observeUrl` 로 에이전트에 먼저 알린다(헬스체크·프리플라이트 제외).
 import {
 	AgUiStream,
 	agUiMessages,
@@ -16,7 +18,7 @@ import {
 	CONVERSATION_ID
 } from "../src/agent/agui.ts";
 import { Agent } from "../src/agent/core.ts";
-import { handle } from "../src/agent/routes.ts";
+import { handle, requestOrigin } from "../src/agent/routes.ts";
 import { modelsFor } from "../src/agent/models.ts";
 
 let passed = 0;
@@ -681,6 +683,73 @@ check("모르는 경로는 404", unknown.status === 404, String(unknown.status))
 
 const preflight = await handle(new Request("https://a/run", { method: "OPTIONS" }), env, agent, ownership);
 check("프리플라이트는 204", preflight.status === 204, String(preflight.status));
+
+// ── 요청 주소(origin) ────────────────────────────────────────────────
+// An extension registers a webhook at, or writes a link from, the origin the
+// agent answered on — not the address a reverse proxy forwarded to.
+{
+	const forwarded = (url, headers) => requestOrigin(new Request(url, { headers }));
+	check(
+		"프록시 헤더가 있으면 그 주소를 쓴다",
+		forwarded("http://localhost:8787/models", { "x-forwarded-proto": "https", "x-forwarded-host": "assist.example.com" }) ===
+			"https://assist.example.com"
+	);
+	check(
+		"쉼표로 이어진 헤더는 첫 값이다",
+		forwarded("http://localhost:8787/models", {
+			"x-forwarded-proto": "https, http",
+			"x-forwarded-host": "assist.example.com, internal:8787"
+		}) === "https://assist.example.com"
+	);
+	check(
+		"기본 포트는 지운다",
+		forwarded("http://a/models", { "x-forwarded-proto": "https", "x-forwarded-host": "assist.example.com:443" }) === "https://assist.example.com"
+	);
+	check(
+		"알 수 없는 프로토콜이면 요청 자신의 주소다",
+		forwarded("http://localhost:8787/models", { "x-forwarded-proto": "ftp", "x-forwarded-host": "assist.example.com" }) ===
+			"http://localhost:8787"
+	);
+	check(
+		"호스트만 있으면 요청 자신의 주소다",
+		forwarded("http://localhost:8787/models", { "x-forwarded-host": "assist.example.com" }) === "http://localhost:8787"
+	);
+	check("헤더가 없으면 요청 자신의 주소다", requestOrigin(new Request("https://a/models")) === "https://a", requestOrigin(new Request("https://a/models")));
+
+	const seen = [];
+	const watcher = {
+		...agent,
+		observeUrl: async (url) => {
+			seen.push(url);
+		}
+	};
+	await handle(
+		new Request("http://localhost:8787/models", {
+			headers: { ...auth, "x-forwarded-proto": "https", "x-forwarded-host": "assist.example.com" }
+		}),
+		env,
+		watcher,
+		ownership
+	);
+	check("라우트가 요청의 공개 주소를 에이전트에 알린다", seen.at(-1) === "https://assist.example.com", JSON.stringify(seen));
+
+	await handle(
+		new Request("https://a/run", {
+			method: "POST",
+			headers: auth,
+			body: JSON.stringify({ threadId: "t1", runId: "r1", messages: [{ role: "user", content: "안녕" }] })
+		}),
+		env,
+		watcher,
+		ownership
+	);
+	check("실행도 주소를 먼저 알린 뒤 시작한다", seen.at(-1) === "https://a" && seen.length === 2, JSON.stringify(seen));
+
+	await handle(new Request("https://a/health"), env, watcher, ownership);
+	await handle(new Request("https://a/run", { method: "OPTIONS" }), env, watcher, ownership);
+	await handle(new Request("https://a/nope"), env, watcher, ownership);
+	check("헬스체크·프리플라이트·모르는 경로는 주소를 알리지 않는다", seen.length === 2, JSON.stringify(seen));
+}
 
 console.log(`\n${passed} 통과, ${failures.length} 실패`);
 if (failures.length > 0) {

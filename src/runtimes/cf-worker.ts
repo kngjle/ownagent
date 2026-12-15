@@ -47,7 +47,7 @@ import { PROVIDER_IDS } from "../agent/models.ts";
 import { ModelCatalog } from "../agent/registry.ts";
 import { ModelSettings, SqlSettingsStore, type ProviderChange, type SettingsView } from "../agent/settings.ts";
 import { exportSnapshot, importSnapshot, type ImportResult, type Snapshot } from "../agent/ownership.ts";
-import { CORS, handle, type AcceptedRun, type AgentApi, type OwnershipApi, type ThreadHistory, type ThreadInfo, type ThreadRunFailure } from "../agent/routes.ts";
+import { CORS, handle, requestOrigin, type AcceptedRun, type AgentApi, type OwnershipApi, type ThreadHistory, type ThreadInfo, type ThreadRunFailure } from "../agent/routes.ts";
 
 export interface Env {
 	/** Workers AI binding: the models run on it, so no API key is needed. */
@@ -84,6 +84,7 @@ interface AgentRpc {
 	setProvider(id: string, change: ProviderChange): Promise<SettingsView>;
 	setDefaultModel(model: string): Promise<SettingsView>;
 	listThreads(): Promise<ThreadInfo[]>;
+	observeUrl(url: string): Promise<void>;
 	extensionsState(): Promise<ExtensionsState>;
 	toggleExtension(name: string, enabled: boolean): Promise<ExtensionsState>;
 	setExtensionConfig(name: string, config: Record<string, string>): Promise<ExtensionsState>;
@@ -150,6 +151,7 @@ function workerApi(env: Env): AgentApi {
 		setProvider: (id, change) => agentFor(env).setProvider(id, change),
 		setDefaultModel: (model) => agentFor(env).setDefaultModel(model),
 		listThreads: () => agentFor(env).listThreads(),
+		observeUrl: (url) => agentFor(env).observeUrl(url),
 		extensionsState: () => agentFor(env).extensionsState(),
 		toggleExtension: (name, enabled) => agentFor(env).toggleExtension(name, enabled),
 		setExtensionConfig: (name, config) => agentFor(env).setExtensionConfig(name, config),
@@ -398,6 +400,11 @@ export class Agent extends DurableObject<Env> {
 		return this.agent.listThreads();
 	}
 
+	/** Where a request was answered, for the extensions that need to know it. */
+	async observeUrl(url: string): Promise<void> {
+		return this.agent.observeUrl(url);
+	}
+
 	/** `GET /threads/:id`: one conversation's transcript and state. */
 	async threadHistory(id: string, limit?: number): Promise<ThreadHistory | undefined> {
 		return this.agent.threadHistory(id, limit);
@@ -468,6 +475,11 @@ export class Agent extends DurableObject<Env> {
 		}
 		const extension = extensionPath(url.pathname);
 		if (extension !== undefined) {
+			// This one arrives as it was sent, so its origin is the caller's: an
+			// extension's webhook URL is built from it. The routes above record it
+			// in the worker (`handle()`), but an extension's own route comes
+			// straight here and would otherwise not be seen.
+			await this.agent.observeUrl(requestOrigin(request));
 			return this.agent.extensionRequest(extension.name, request, extension.subpath, {
 				waitUntil: (promise) => this.background(promise)
 			});

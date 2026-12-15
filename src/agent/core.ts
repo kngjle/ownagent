@@ -348,6 +348,17 @@ export class Agent {
 		await this.packageExtensions?.restore();
 	}
 
+	/**
+	 * Record the origin a request reached this agent on, for the package
+	 * extensions that need to know where they run: it reaches them as
+	 * `context.agentUrl` on `onConfig`. The routes call it with each request's
+	 * origin before the request's work runs, and a repeat of the address already
+	 * recorded costs nothing.
+	 */
+	async observeUrl(url: string): Promise<void> {
+		await this.packageExtensions?.setAgentUrl(url);
+	}
+
 	/** `GET /models`: the models this deployment offers, and its default. */
 	modelList(): { default: string; models: readonly ModelInfo[] } {
 		return { default: this.defaultNow()?.id ?? "", models: this.modelsNow() };

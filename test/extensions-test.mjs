@@ -8,6 +8,8 @@
 //    저장은 그대로 진행되며, 늦은 실패도 unhandled rejection 이 되지 않는다(타입은 test/types).
 //  - onConfig 격리: 돌려준 값의 `then` 을 읽다 던지는 getter 도 훅 실패와 같게 로그만 남기고
 //    시작·토글·저장을 그대로 마친다.
+//  - agentUrl: 요청이 보여 준 공개 주소가 onConfig 의 둘째 인자로 가고, 같은 주소는 다시
+//    부르지 않으며, 로컬 헬스체크는 공개 주소를 덮지 않는다(라우트→Agent 까지 확인).
 //  - GET /extensions: 패키지 확장과 MCP 서버가 `kind` 로 구분된 한 목록으로 온다.
 //  - /_export → /_import: 확장 스위치가 스냅샷을 따라 옮겨진다(이미 있으면 건너뛴다).
 //  - CLI --ext: 두 번 주면 배열이고, 생성한 엔트리가 확장을 런타임에 넘긴다(그리고 specifier 도 남긴다).
@@ -32,6 +34,7 @@ import {
 	extensionPath,
 	extensionResponse,
 	extensionsState,
+	isLocalOrigin,
 	setBundledExtensions,
 	SqlExtensionStore
 } from "../src/agent/extensions.ts";
@@ -743,6 +746,155 @@ function installed(registry) {
 	);
 }
 
+// ── agentUrl: 요청이 보여 준 주소가 onConfig 의 둘째 인자로 간다 ────────
+// An extension cannot know at build time where its agent answers (a webhook URL
+// it registers, a link it writes), so the routes hand the agent each request's
+// origin and the extensions that are on hear it through the same hook that
+// hands them their settings.
+{
+	/** An `ownagent` extension that keeps what `onConfig` handed it, context included. */
+	const withContext = (name, calls) => ({
+		...settingsExtension(name),
+		onConfig: (config, context) => {
+			calls.push({ config: { ...config }, context: { ...context } });
+		}
+	});
+
+	setBundledExtensions([], []);
+	const store = new MemoryExtensionStore();
+	await store.put({ name: "hello", enabled: 1, config: JSON.stringify({ channel: "#ops" }), updated_at: 1 });
+	await store.put({ name: "off", enabled: 0, config: JSON.stringify({ channel: "#quiet" }), updated_at: 1 });
+	const heard = [];
+	const offHeard = [];
+	const extensions = new PackageExtensions({
+		bundled: [withContext("hello", heard), withContext("off", offHeard)],
+		store,
+		registry: createRegistry()
+	});
+	await extensions.restore();
+	check("시작할 때는 아직 주소가 없다", heard.length === 1 && heard[0].context.agentUrl === undefined, JSON.stringify(heard));
+
+	await extensions.setAgentUrl("https://assist.example.com");
+	check(
+		"첫 주소가 켜진 확장에 onConfig 로 간다",
+		heard.length === 2 && heard[1].context.agentUrl === "https://assist.example.com",
+		JSON.stringify(heard)
+	);
+	check(
+		"주소를 알려 줄 때도 저장된 설정을 함께 준다",
+		heard[1].config.channel === "#ops" && heard[1].config.apiKey === "",
+		JSON.stringify(heard[1].config)
+	);
+	check("꺼진 확장은 주소를 받지 않는다", offHeard.length === 0, JSON.stringify(offHeard));
+
+	await extensions.setAgentUrl("https://assist.example.com");
+	check("같은 주소는 다시 부르지 않는다", heard.length === 2, JSON.stringify(heard.length));
+
+	await extensions.setAgentUrl("http://localhost:8787");
+	check(
+		"로컬 헬스체크는 공개 주소를 덮지 않는다",
+		heard.length === 2 && heard[1].context.agentUrl === "https://assist.example.com",
+		JSON.stringify(heard.at(-1))
+	);
+
+	await extensions.setAgentUrl("https://other.example.com");
+	check(
+		"주소가 바뀌면 다시 부른다",
+		heard.length === 3 && heard[2].context.agentUrl === "https://other.example.com",
+		JSON.stringify(heard.at(-1))
+	);
+
+	await extensions.toggle("hello", false);
+	await extensions.toggle("hello", true);
+	check("다시 켜면 지금 주소를 함께 받는다", heard.at(-1).context.agentUrl === "https://other.example.com", JSON.stringify(heard.at(-1)));
+
+	await extensions.setConfig("hello", { channel: "#dev" });
+	check(
+		"설정을 저장할 때도 주소가 함께 간다",
+		heard.at(-1).config.channel === "#dev" && heard.at(-1).context.agentUrl === "https://other.example.com",
+		JSON.stringify(heard.at(-1))
+	);
+
+	// A box called only on its own address still records that one; the first
+	// public caller replaces it, and a local caller never takes it back.
+	const localCalls = [];
+	const localOnly = new PackageExtensions({
+		bundled: [withContext("local", localCalls)],
+		store: new MemoryExtensionStore(),
+		registry: createRegistry()
+	});
+	await localOnly.restore();
+	await localOnly.setAgentUrl("http://127.0.0.1:8787");
+	check("공개 주소가 없을 때는 로컬 주소도 기록한다", localCalls.at(-1)?.context.agentUrl === "http://127.0.0.1:8787", JSON.stringify(localCalls));
+	await localOnly.setAgentUrl("https://assist.example.com");
+	check("공개 주소가 오면 로컬 주소를 바꾼다", localCalls.at(-1)?.context.agentUrl === "https://assist.example.com", JSON.stringify(localCalls));
+	await localOnly.setAgentUrl("http://[::1]:8787");
+	check(
+		"그 뒤에는 로컬 주소가 다시 덮지 못한다",
+		localCalls.at(-1)?.context.agentUrl === "https://assist.example.com" && localCalls.length === 3,
+		JSON.stringify(localCalls.map((call) => call.context.agentUrl))
+	);
+
+	check(
+		"루프백 주소만 로컬로 본다",
+		isLocalOrigin("http://localhost:8787") &&
+			isLocalOrigin("http://127.0.0.1:1") &&
+			isLocalOrigin("http://[::1]:8787") &&
+			!isLocalOrigin("https://192.168.0.10:8787") &&
+			!isLocalOrigin("https://assist.example.com"),
+		JSON.stringify(["localhost", "192.168.0.10", "assist.example.com"].map((host) => isLocalOrigin(host)))
+	);
+
+	// The whole way: a request behind a reverse proxy (its own URL is the proxy's
+	// `localhost:8787`) tells the agent the address callers really use.
+	const chainHeard = [];
+	const chainAgent = new Agent({
+		conversations: {
+			create: async () => {
+				throw new Error("no conversation is needed here");
+			},
+			get: () => undefined,
+			list: async () => []
+		},
+		threads: {
+			conversation: async () => undefined,
+			link: async () => undefined,
+			list: async () => [],
+			state: async () => ({}),
+			saveState: async () => undefined,
+			titles: async () => new Map(),
+			saveTitle: async () => undefined
+		},
+		models: [],
+		resolveModel: () => undefined,
+		defaultModel: { provider: "fake", id: "fake-model" },
+		systemPrompt: "",
+		extensions: {
+			bundled: [withContext("chain", chainHeard)],
+			store: new MemoryExtensionStore(),
+			registry: createRegistry()
+		}
+	});
+	await chainAgent.restoreExtensions();
+	// Only what this route needs: the origin recording is what is under test, and
+	// `/threads` records it before the token gate turns the call away.
+	const chainApi = { observeUrl: (url) => chainAgent.observeUrl(url) };
+	const chainOwnership = { export: async () => ({}), import: async () => ({}) };
+	await handle(
+		new Request("http://localhost:8787/threads", {
+			headers: { "x-forwarded-proto": "https", "x-forwarded-host": "assist.example.com" }
+		}),
+		{ AUTH_TOKEN: "t" },
+		chainApi,
+		chainOwnership
+	);
+	check(
+		"handle 이 리버스 프록시 뒤의 공개 주소를 확장에 준다",
+		chainHeard.at(-1)?.context.agentUrl === "https://assist.example.com",
+		JSON.stringify(chainHeard.map((call) => call.context.agentUrl))
+	);
+}
+
 // ── 예전 표에 config 열을 더한다 ───────────────────────────────────────
 {
 	const { DatabaseSync } = await import("node:sqlite");
@@ -1180,16 +1332,17 @@ const hello = defineExtension({
 });
 // An ownagent extension: settings the owner fills in, a hook that keeps them for
 // the tools, and a route under /ext/hello that reports what the hook was handed.
-const seen = { calls: 0, config: null };
+const seen = { calls: 0, config: null, context: null };
 export default {
 	...hello,
 	config: [
 		{ key: "greeting", label: "Greeting" },
 		{ key: "token", label: "Token", secret: true }
 	],
-	onConfig: (config) => {
+	onConfig: (config, context) => {
 		seen.calls += 1;
 		seen.config = config;
+		seen.context = { ...context };
 	},
 	fetch: async (request, ctx) =>
 		Response.json({
@@ -1199,6 +1352,7 @@ export default {
 			subpath: ctx.subpath,
 			config: ctx.config,
 			hook: seen.config,
+			hookContext: seen.context,
 			hookCalls: seen.calls
 		})
 };
@@ -1320,10 +1474,18 @@ try {
 		JSON.stringify(pingBody)
 	);
 	check("설정을 저장하기 전에는 빈 값이다", pingBody.config.greeting === "" && pingBody.config.token === "", JSON.stringify(pingBody.config));
+	// Two calls by now: the start-up one with nothing saved, and the one the first
+	// HTTP request made with this server's own address — the same origin the
+	// extension would build a webhook URL from.
 	check(
 		"도구는 첫 HTTP 요청 전에 이미 저장된 설정을 받아 두었다",
-		pingBody.hookCalls === 1 && pingBody.hook.greeting === "",
+		pingBody.hookCalls === 2 && pingBody.hook.greeting === "",
 		JSON.stringify({ hook: pingBody.hook, hookCalls: pingBody.hookCalls })
+	);
+	check(
+		"첫 요청이 알려 준 주소를 onConfig 로 받는다",
+		pingBody.hookContext.agentUrl === a.url,
+		JSON.stringify({ context: pingBody.hookContext, url: a.url })
 	);
 	const unknownExt = await fetch(`${a.url}/ext/nope/ping`);
 	check("모르는 확장의 /ext 는 404", unknownExt.status === 404, String(unknownExt.status));
@@ -1346,7 +1508,7 @@ try {
 	check("확장이 저장된 설정을 읽는다", pingSaved.config.greeting === "안녕" && pingSaved.config.token === "t0k", JSON.stringify(pingSaved.config));
 	check(
 		"설정을 저장하면 onConfig 가 도구 쪽에도 새 값을 준다",
-		pingSaved.hook.greeting === "안녕" && pingSaved.hook.token === "t0k" && pingSaved.hookCalls === 2,
+		pingSaved.hook.greeting === "안녕" && pingSaved.hook.token === "t0k" && pingSaved.hookCalls === 3,
 		JSON.stringify({ hook: pingSaved.hook, hookCalls: pingSaved.hookCalls })
 	);
 
@@ -1398,7 +1560,7 @@ try {
 	const beforeHook = await (await fetch(`${b.url}/ext/hello/ping`, { method: "POST", body: "" })).json();
 	check(
 		"옮기기 전 새 서버의 확장은 빈 설정으로 시작한다",
-		beforeHook.hookCalls === 1 && beforeHook.hook.greeting === "",
+		beforeHook.hookCalls === 2 && beforeHook.hook.greeting === "",
 		JSON.stringify({ hook: beforeHook.hook, hookCalls: beforeHook.hookCalls })
 	);
 	const imported = await (await fetch(`${b.url}/_import`, { method: "POST", headers: json, body: JSON.stringify(exported) })).json();
@@ -1429,7 +1591,7 @@ try {
 	const movedHook = await (await fetch(`${b.url}/ext/hello/ping`, { method: "POST", body: "" })).json();
 	check(
 		"옮긴 설정이 켜질 때 onConfig 로 도구에 닿는다",
-		movedHook.hook.greeting === "안녕" && movedHook.hook.token === "t0k" && movedHook.hookCalls === 2,
+		movedHook.hook.greeting === "안녕" && movedHook.hook.token === "t0k" && movedHook.hookCalls === 3,
 		JSON.stringify({ hook: movedHook.hook, hookCalls: movedHook.hookCalls })
 	);
 	await b.stop();

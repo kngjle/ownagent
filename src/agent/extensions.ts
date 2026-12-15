@@ -22,10 +22,10 @@
  * `GET /extensions` answers both kinds — the bundled packages here and the
  * remote MCP servers in `mcp.ts` — as one list, which is what the UI draws.
  *
- * An `ownagent` extension may also ask for settings (`config`), be told them
- * through `onConfig` when they change, and bring its own HTTP routes (`fetch`,
- * answered under `/ext/<name>`); a plain pi-durable `Extension` brings none of
- * these and works as it always did.
+ * An `ownagent` extension may also ask for settings (`config`), be told them —
+ * and the origin the agent answers on — through `onConfig`, and bring its own
+ * HTTP routes (`fetch`, answered under `/ext/<name>`); a plain pi-durable
+ * `Extension` brings none of these and works as it always did.
  */
 import type { Extension, Registry } from "@earendil-works/pi-durable";
 import type { McpServerState, McpState } from "./mcp.ts";
@@ -47,6 +47,27 @@ export interface ExtensionConfigField {
 	readonly secret?: boolean;
 	/** A hint for an empty input. */
 	readonly placeholder?: string;
+}
+
+/**
+ * What a package extension's `onConfig` is told besides its settings: where the
+ * agent is, once a request has shown it.
+ */
+export interface ExtensionConfigContext {
+	/**
+	 * The origin the agent answered a request on — `https://assist.example.com`,
+	 * no trailing slash — as the last caller showed it: the request's own origin,
+	 * or the `X-Forwarded-Proto`/`X-Forwarded-Host` a reverse proxy put in front
+	 * of it (`requestOrigin()` in `routes.ts`).
+	 *
+	 * Absent until a request has arrived — a start-up restore knows no address
+	 * yet — and the box's own `localhost` never takes the place of a public
+	 * address a real caller showed.
+	 *
+	 * It is what an extension cannot know at build time but needs to say: the
+	 * webhook URL it registers with Slack, the link it puts in a message.
+	 */
+	readonly agentUrl?: string;
 }
 
 /** How `ctx.run()` ended: the thread's answer, or why there was none. */
@@ -108,11 +129,18 @@ export interface OwnExtension extends Extension {
 	 * arrives anyway — an extension written in JavaScript — is logged and its
 	 * promise swallowed, so it cannot fail as an unhandled rejection.
 	 *
+	 * The second argument says where the agent is (`context.agentUrl`), once a
+	 * request has shown it; a hook that only wants the settings is written with
+	 * one parameter and is unchanged by it.
+	 *
 	 * A hook that throws is logged and does not stop the other extensions from
 	 * loading or the owner from saving. An extension that reads its settings from
 	 * `fetch` alone needs none of this.
 	 */
-	onConfig?: (config: Readonly<Record<string, string>>) => undefined;
+	onConfig?: (
+		config: Readonly<Record<string, string>>,
+		context: ExtensionConfigContext
+	) => undefined;
 	/**
 	 * Answer a request under `/ext/<name>`. The request arrives as it was sent
 	 * (URL, headers and body untouched), because a webhook's signature is over
@@ -272,6 +300,28 @@ function declaredConfig(
 }
 
 /**
+ * The hosts a caller on the box itself uses. They are how a health check or a
+ * `curl` reaches the agent, never the address callers elsewhere use.
+ */
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"]);
+
+/**
+ * Whether `origin` names the machine the agent runs on rather than an address
+ * reached from outside it. Only the loopback and unspecified addresses count: a
+ * LAN address (`http://192.168.0.10:8787`) is an address someone really called
+ * the agent on, even when it is not the public one.
+ */
+export function isLocalOrigin(origin: string): boolean {
+	let host: string;
+	try {
+		host = new URL(origin).hostname.toLowerCase();
+	} catch {
+		return false;
+	}
+	return LOCAL_HOSTS.has(host) || host.endsWith(".localhost");
+}
+
+/**
  * Whether a value is a promise or another thenable — what a synchronous
  * `onConfig` hook must not return (`notifyConfig()` says so and lets it go).
  *
@@ -381,6 +431,8 @@ export class PackageExtensions {
 	private readonly entries: readonly SwitchableExtension[];
 	private readonly store: ExtensionStore;
 	private readonly registry: Registry;
+	/** The origin the agent last answered a request on; `undefined` until one arrives. */
+	private agentUrl: string | undefined;
 
 	constructor(input: {
 		readonly bundled: readonly OwnExtension[];
@@ -408,6 +460,50 @@ export class PackageExtensions {
 	/** The bundled extension with this name, when the build carries one. */
 	find(name: string): OwnExtension | undefined {
 		return this.entries.find((entry) => entry.extension.name === name)?.extension;
+	}
+
+	/** The context `onConfig` is given: where the agent is, once a request has shown it. */
+	private configContext(): ExtensionConfigContext {
+		return this.agentUrl === undefined ? {} : { agentUrl: this.agentUrl };
+	}
+
+	/**
+	 * Record the origin a request reached this agent on, and hand it to every
+	 * extension that is on now.
+	 *
+	 * An extension cannot know at build time where its agent will answer, but a
+	 * webhook URL it registers or a link it writes needs it, so this is where the
+	 * address becomes known: `routes.ts` calls it with each request's origin
+	 * before the request's work runs, and the extensions already on hear it
+	 * through `onConfig` — the same hook that hands them their settings, with the
+	 * settings they already have.
+	 *
+	 * The address already recorded changes nothing, and returns without reading
+	 * the switches: every request would otherwise pay for a list it does not
+	 * change. A caller on the box itself (`localhost`, `127.0.0.1`, `[::1]`) does
+	 * not take the place of a public address a real caller showed, though it does
+	 * fill in when nothing else has.
+	 */
+	async setAgentUrl(url: string): Promise<void> {
+		if (url === "" || url === this.agentUrl) return;
+		if (isLocalOrigin(url) && this.agentUrl !== undefined && !isLocalOrigin(this.agentUrl)) return;
+		this.agentUrl = url;
+		const rows = new Map((await this.store.list()).map((row) => [row.name, row]));
+		// A request that arrived while this one waited may have moved the address:
+		// only the address that is still current hands itself over, so the hooks
+		// see the newest one last rather than a stale one after it.
+		if (this.agentUrl !== url) return;
+		for (const entry of this.entries) {
+			const row = rows.get(entry.extension.name);
+			// The same reading `restore()` and `state()` use: a `--ext` extension
+			// without a row is on, a built-in without one is off.
+			if (row === undefined ? entry.builtin : row.enabled === 0) continue;
+			this.notifyConfig(
+				entry.extension,
+				declaredConfig(entry.extension, parseExtensionConfig(row?.config)),
+				this.configContext()
+			);
+		}
 	}
 
 	/** Whether one extension's tools are installed right now (a new one starts on, a built-in off). */
@@ -440,12 +536,16 @@ export class PackageExtensions {
 					continue;
 				}
 				await this.store.put({ name, enabled: 1, config: extensionConfigText(undefined), updated_at: Date.now() });
-				this.notifyConfig(entry.extension, declaredConfig(entry.extension, {}));
+				this.notifyConfig(entry.extension, declaredConfig(entry.extension, {}), this.configContext());
 				this.registry.install(entry.extension);
 				continue;
 			}
 			if (row.enabled === 1) {
-				this.notifyConfig(entry.extension, declaredConfig(entry.extension, parseExtensionConfig(row.config)));
+				this.notifyConfig(
+					entry.extension,
+					declaredConfig(entry.extension, parseExtensionConfig(row.config)),
+					this.configContext()
+				);
 				this.registry.install(entry.extension);
 			} else this.registry.uninstall(entry.extension);
 		}
@@ -519,7 +619,7 @@ export class PackageExtensions {
 			else if (stored[field.key] === undefined) stored[field.key] = "";
 		}
 		await this.store.put({ name, enabled, config: extensionConfigText(stored), updated_at: Date.now() });
-		if (enabled !== 0) this.notifyConfig(extension, declaredConfig(extension, stored));
+		if (enabled !== 0) this.notifyConfig(extension, declaredConfig(extension, stored), this.configContext());
 		return this.state();
 	}
 
@@ -540,7 +640,7 @@ export class PackageExtensions {
 			updated_at: Date.now()
 		});
 		if (enabled) {
-			this.notifyConfig(extension, declaredConfig(extension, stored));
+			this.notifyConfig(extension, declaredConfig(extension, stored), this.configContext());
 			this.registry.install(extension);
 		} else this.registry.uninstall(extension);
 		return this.state();
@@ -548,7 +648,8 @@ export class PackageExtensions {
 
 	/**
 	 * Hand one extension its saved settings through `onConfig`, the same settings
-	 * its `fetch` reads as `ctx.config`.
+	 * its `fetch` reads as `ctx.config`, with where the agent is as the second
+	 * argument (nothing on it until a request has shown an address).
 	 *
 	 * It is called synchronously, right before the install on the two paths that
 	 * install tools (`restore()`, `toggle()`) and right after the row is written on
@@ -572,12 +673,16 @@ export class PackageExtensions {
 	 * logged as a rejected hook, so no returned value leaves this method as an
 	 * exception.
 	 */
-	private notifyConfig(extension: OwnExtension, config: Readonly<Record<string, string>>): void {
+	private notifyConfig(
+		extension: OwnExtension,
+		config: Readonly<Record<string, string>>,
+		context: ExtensionConfigContext = {}
+	): void {
 		const hook = extension.onConfig;
 		if (hook === undefined) return;
 		const name = JSON.stringify(extension.name);
 		try {
-			const returned = hook(config);
+			const returned = hook(config, context);
 			if (!isThenable(returned)) return;
 			console.error(
 				`package extension ${name} must handle its settings synchronously, but its onConfig hook returned a promise: ` +

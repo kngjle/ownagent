@@ -405,8 +405,9 @@ export default {
     { key: "apiKey", label: "API key", secret: true },
     { key: "channel", label: "Channel" }
   ],
-  onConfig: (config) => {               // the same settings, for the tools (sync)
+  onConfig: (config, context) => {      // the settings, and where the agent is (sync)
     saved = config;
+    where = context.agentUrl;           // https://myagent.example.com, once a request shows it
   },
   fetch: async (request, ctx) => {      // /ext/<name>/… , with the request as it was sent
     const detail = await ctx.run({ threadId: "inbox", message: request.headers.get("X-Text") ?? "" });
@@ -418,7 +419,7 @@ export default {
 
 - `ctx.config` is every saved setting, secrets included. `GET /extensions` shows non-secret values
   and only whether a secret is saved, so a key never travels back to a browser.
-- `onConfig(config)` is how the tools get those settings: `ctx.config` reaches a `fetch` handler
+- `onConfig(config, context)` is how the tools get those settings: `ctx.config` reaches a `fetch` handler
   only. The agent calls it when the extension's tools are installed (a start, a `move`, its switch
   turned on) and again when settings are saved while it is on, with the same object `fetch` sees.
   It is synchronous and called right before the tools go on the model's list, so keep it short:
@@ -427,6 +428,13 @@ export default {
   compile error; one that arrives anyway from JavaScript is logged and its promise dropped, never
   waited on. A hook that throws is logged and costs neither the other extensions, the install nor
   the save.
+- `context.agentUrl` is where the agent is: the origin the last request reached it on
+  (`https://myagent.xxx.workers.dev`), or what `X-Forwarded-Proto` and `X-Forwarded-Host` say when it
+  sits behind a reverse proxy — the address a webhook URL or a link is built from, which nothing in
+  the build can know. It is absent until a request has arrived (a start-up restore has no address
+  yet), a local call (`http://127.0.0.1:8787`) never takes the place of a public one, and it is
+  handed over like the settings: with the install, on a save, and when the address itself changes.
+  A hook that wants only the settings takes one parameter and is unchanged.
 - `ctx.run()` puts a message on a thread and returns `{ threadId, status, text, reason?, model? }` —
   the same thread mapping and model choice `POST /run` uses: the default model and the keys saved in
   the web UI, so an extension or a Slack message runs on what the owner set up in the browser.

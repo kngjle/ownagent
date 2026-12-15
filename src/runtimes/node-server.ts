@@ -376,6 +376,8 @@ function nodeApi(
 		setProvider: (id: string, change: ProviderChange): Promise<SettingsView> => agent.setProvider(id, change),
 		setDefaultModel: (model: string) => agent.setDefaultModel(model),
 		listThreads: () => agent.listThreads(),
+		// Where this process was called is what an extension gets as its agent URL.
+		observeUrl: (url) => agent.observeUrl(url),
 		extensionsState: extensions,
 		toggleExtension: async (name, enabled) => {
 			await agent.toggleExtension(name, enabled);
