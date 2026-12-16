@@ -350,10 +350,11 @@ export class Agent {
 
 	/**
 	 * Record the origin a request reached this agent on, for the package
-	 * extensions that need to know where they run: it reaches them as
-	 * `context.agentUrl` on `onConfig`. The routes call it with the origin of a
-	 * request past the token gate before the request's work runs, so the address
-	 * is the owner's; a repeat of the address already recorded costs nothing.
+	 * extensions that need to know where they run: a tool or section of theirs
+	 * reads it as `ext.agent.url` when it is called. The routes call it with the
+	 * origin of a request past the token gate before the request's work runs, so
+	 * the address is the owner's; a repeat of the address already recorded costs
+	 * nothing, and nothing else in the agent has to be told.
 	 */
 	async observeUrl(url: string): Promise<void> {
 		await this.packageExtensions?.setAgentUrl(url);

@@ -386,14 +386,14 @@ export async function handle(
 	// move it either. With no `AUTH_TOKEN` there is no gate to pass, and every
 	// request that reaches a route records its address as before.
 	//
-	// Recording it is a courtesy to the extensions, not part of the answer: a
-	// switch list that cannot be read right now must not fail a `/models` or a
-	// `/run`. The address stays unknown, and the next request reads it again.
+	// Recording it is a courtesy to the extensions, not part of the answer: naming
+	// the address takes no read of its own, so a failure here would come from an
+	// extension's code and must not fail a `/models` or a `/run`.
 	if (guarded) {
 		try {
 			await agent.observeUrl?.(requestOrigin(request));
 		} catch {
-			// A transient failure leaves the address unknown; the next request retries it.
+			// The request is answered either way; the next one names the address again.
 		}
 	}
 
