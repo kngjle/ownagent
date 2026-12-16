@@ -23,17 +23,26 @@
  * remote MCP servers in `mcp.ts` — as one list, which is what the UI draws.
  *
  * An `ownagent` extension may also ask its owner for settings (`config`),
- * receive them — and the origin the agent answers on — on every call of its
- * tools and sections, and bring its own HTTP routes (`fetch`, answered under
- * `/ext/<name>`); a plain pi-durable `Extension` brings none of these and works
- * as it always did.
+ * receive them as the last argument of its tools, sections and `fetch`, and
+ * bring its own HTTP routes (`fetch`, answered under `/ext/<name>`); the agent
+ * its tools and sections see also carries the origin it answers on (`url`), and
+ * a plain pi-durable `Extension` brings none of these and works as it always did.
  */
-import type { Extension, PromptSection, Registry, ToolRegistration } from "@earendil-works/pi-durable";
+import type { Context } from "@earendil-works/chord/context";
+import type {
+	Agent,
+	Extension,
+	PromptInput,
+	PromptSection,
+	Registry,
+	ToolExecutionApi,
+	ToolRegistration
+} from "@earendil-works/pi-durable";
 import type { McpServerState, McpState } from "./mcp.ts";
 
 /**
  * One setting a package extension asks its owner for, shown as an input in the
- * Extensions drawer. The extension reads the saved value as `ctx.config[key]`.
+ * Extensions drawer. The extension reads the saved value as `config[key]`.
  */
 export interface ExtensionConfigField {
 	/** The key the value is stored and read under. */
@@ -51,9 +60,10 @@ export interface ExtensionConfigField {
 }
 
 /**
- * Where the agent answers, as an extension's own code sees it.
+ * A conversation's agent as an `ownagent` extension sees it: pi-durable's
+ * `Agent`, and where the agent is.
  */
-export interface ExtensionAgentInfo {
+export interface OwnAgent extends Agent {
 	/**
 	 * The origin the agent answered a request on — `https://assist.example.com`,
 	 * no trailing slash — as the last request past the token gate showed it: the
@@ -75,52 +85,59 @@ export interface ExtensionAgentInfo {
 	readonly url?: string;
 }
 
-/**
- * What a package extension's `tools` and `sections` are handed on every call:
- * its saved settings, and where the agent is.
- *
- * Read from the extension store at the moment of the call, so a tool sees a
- * setting the owner saved a moment ago without the extension being
- * reinstalled, and never a stale copy.
- */
-export interface ExtensionContext {
-	/** This extension's saved settings, secrets included — what `fetch` reads as `ctx.config`. */
-	readonly config: Readonly<Record<string, string>>;
-	/** Where the agent is. */
-	readonly agent: ExtensionAgentInfo;
-}
-
 /** `ToolRegistration["execute"]`'s parameters, named here so the last one can be added. */
 type ToolExecute = ToolRegistration["execute"];
 /** `PromptSection["render"]`'s parameters, named here so the last one can be added. */
 type SectionRender = PromptSection["render"];
 
 /**
- * A tool an `ownagent` extension brings: pi-durable's `ToolRegistration`, with
- * the extension's `ExtensionContext` as an optional fourth argument.
+ * The `api` a tool's `execute()` is handed: pi-durable's `ToolExecutionApi`,
+ * whose `agent(context)` answers with an `OwnAgent` — the agent, and where it is.
+ */
+export interface OwnToolApi extends ToolExecutionApi {
+	agent(context: Context): Promise<OwnAgent>;
+}
+
+/**
+ * A tool an `ownagent` extension brings: pi-durable's `ToolRegistration`, whose
+ * `execute()` receives an `OwnToolApi` and, as an optional fourth argument, the
+ * extension's saved settings.
  *
- * `ext` is optional, and a three-parameter `execute` is a four-parameter one
- * that ignores it, so a plain pi-durable tool — `defineTool()`'s, or a package's
- * — is an `OwnTool` already and nothing about it changes.
+ * The settings are read from the extension store at the moment of the call, so
+ * a tool sees a setting the owner saved a moment ago without the extension
+ * being reinstalled, and never a stale copy. `config` is optional, and a
+ * three-parameter `execute` is a four-parameter one that ignores it, so a plain
+ * pi-durable tool — `defineTool()`'s, or a package's — is an `OwnTool` already
+ * and nothing about it changes.
  */
 export type OwnTool = Omit<ToolRegistration, "execute"> & {
 	execute(
 		args: Parameters<ToolExecute>[0],
-		api: Parameters<ToolExecute>[1],
+		api: OwnToolApi,
 		context: Parameters<ToolExecute>[2],
-		ext?: ExtensionContext
+		config?: Readonly<Record<string, string>>
 	): ReturnType<ToolExecute>;
 };
 
 /**
+ * The `input` a section's `render()` is handed: pi-durable's `PromptInput`,
+ * whose `agent` is an `OwnAgent` — the agent, and where it is.
+ */
+export type OwnPromptInput = Omit<PromptInput, "agent"> & {
+	readonly agent: OwnAgent;
+};
+
+/**
  * A prompt section an `ownagent` extension brings: pi-durable's `PromptSection`,
- * with the same `ExtensionContext` as an optional third argument of `render()`.
+ * whose `render()` receives an `OwnPromptInput` and, as an optional third
+ * argument, the extension's saved settings — read at the moment of the render,
+ * on the same terms as an `OwnTool`'s.
  */
 export type OwnPromptSection = Omit<PromptSection, "render"> & {
 	render(
-		input: Parameters<SectionRender>[0],
+		input: OwnPromptInput,
 		context: Parameters<SectionRender>[1],
-		ext?: ExtensionContext
+		config?: Readonly<Record<string, string>>
 	): ReturnType<SectionRender>;
 };
 
@@ -138,8 +155,6 @@ export interface ExtensionRunResult {
 
 /** What an extension's `fetch` gets for one request under `/ext/<name>`. */
 export interface ExtensionHttpContext {
-	/** This extension's saved settings, secrets included — the same object its tools are handed. */
-	readonly config: Readonly<Record<string, string>>;
 	/** The path after `/ext/<name>`: `""`, `"/webhook"`, `"/a/b"`. */
 	readonly subpath: string;
 	/** Put a message on a thread and wait for the answer. */
@@ -153,33 +168,40 @@ export interface ExtensionHttpContext {
 
 /**
  * A bundled extension as `ownagent` carries it: pi-durable's `Extension`, and —
- * all optional — the settings its owner fills in, the `ExtensionContext` its
- * tools and sections receive, and the HTTP routes under `/ext/<name>`. A plain
- * `Extension` (such as `pi-durable-sprites`) is one of these already, with none
- * of them.
+ * all optional — the settings its owner fills in, which its tools, sections
+ * and `fetch` receive on every call, and the HTTP routes under `/ext/<name>`. A
+ * plain `Extension` (such as `pi-durable-sprites`) is one of these already,
+ * with none of them.
  */
 export interface OwnExtension extends Extension {
 	/** The settings the Extensions drawer asks for. */
 	readonly config?: readonly ExtensionConfigField[];
 	/**
-	 * This extension's tools, each of which may take the saved settings and where
-	 * the agent is as an optional fourth argument of `execute()`. The agent wraps
-	 * them as they are installed, so the argument is read from the store on every
-	 * call — a tool never holds a stale setting.
+	 * This extension's tools, whose `execute()` receives an `api` whose
+	 * `agent(context)` answers an `OwnAgent` (with `url`) and the saved settings
+	 * as an optional fourth argument. The agent wraps them as they are installed,
+	 * so the settings are read from the store on every call — a tool never holds
+	 * a stale setting.
 	 */
 	readonly tools?: readonly OwnTool[];
 	/**
-	 * This extension's prompt sections, whose `render()` may take the same context
-	 * as an optional third argument, read fresh on every render.
+	 * This extension's prompt sections, whose `render()` receives an
+	 * `OwnPromptInput` (with `agent.url`) and the saved settings as an optional
+	 * third argument, read fresh on every render.
 	 */
 	readonly sections?: readonly OwnPromptSection[];
 	/**
 	 * Answer a request under `/ext/<name>`. The request arrives as it was sent
 	 * (URL, headers and body untouched), because a webhook's signature is over
 	 * exactly those bytes. Not behind `AUTH_TOKEN`: the handler verifies its own
-	 * caller.
+	 * caller. The saved settings come as the third argument, read fresh on every
+	 * request.
 	 */
-	fetch?: (request: Request, context: ExtensionHttpContext) => Promise<Response> | Response;
+	fetch?: (
+		request: Request,
+		context: ExtensionHttpContext,
+		config?: Readonly<Record<string, string>>
+	) => Promise<Response> | Response;
 }
 
 /** One bundled extension, as `GET /extensions` reports it. */
@@ -320,7 +342,7 @@ export function extensionConfigText(config: Readonly<Record<string, string>> | u
 /**
  * A row's saved settings as the extension's own code reads them: the fields it
  * declares, an unsaved one empty, and no key it does not declare. This is the
- * value `fetch` gets as `ctx.config` and a tool or section as `ext.config`.
+ * value a tool, a section and `fetch` get as their last argument.
  */
 function declaredConfig(
 	extension: OwnExtension,
@@ -479,14 +501,10 @@ export class PackageExtensions {
 		return this.entries.find((entry) => entry.extension.name === name)?.extension;
 	}
 
-	/** Where the agent is, as its tools and sections read it. */
-	private agentInfo(): ExtensionAgentInfo {
-		return this.agentUrl === undefined ? {} : { url: this.agentUrl };
-	}
-
 	/**
-	 * What one call of an extension's tool or section is handed: the settings as
-	 * the store holds them now, and where the agent is.
+	 * What one call of an extension's tool, section or `fetch` is handed as its
+	 * last argument: the settings as the store holds them now (`{}` when the
+	 * extension declares none).
 	 *
 	 * The row is read on every call rather than cached (`mcp.ts` reads its servers
 	 * the same way), so a setting the owner saves a moment ago is the one the next
@@ -494,18 +512,16 @@ export class PackageExtensions {
 	 * database. An extension that declares no setting has nothing to read, and its
 	 * calls cost no lookup.
 	 */
-	private async extensionContext(extension: OwnExtension): Promise<ExtensionContext> {
-		const declared = (extension.config ?? []).length > 0;
-		const row = declared ? await this.store.get(extension.name) : undefined;
-		return {
-			config: declaredConfig(extension, parseExtensionConfig(row?.config)),
-			agent: this.agentInfo()
-		};
+	private async extensionConfig(extension: OwnExtension): Promise<Readonly<Record<string, string>>> {
+		if ((extension.config ?? []).length === 0) return {};
+		const row = await this.store.get(extension.name);
+		return declaredConfig(extension, parseExtensionConfig(row?.config));
 	}
 
 	/**
 	 * The extension as the registry gets it: its tools and sections wrapped, so
-	 * each call is handed this extension's `ExtensionContext`.
+	 * each call is handed this extension's saved settings and an `OwnAgent` that
+	 * carries where the agent is.
 	 *
 	 * Only the extension that is installed is wrapped — `find()`, `state()` and
 	 * `extensionResponse()` keep the object the build carries — because the
@@ -526,21 +542,38 @@ export class PackageExtensions {
 		};
 	}
 
-	/** A tool that reads the context when it is called, not when it was installed. */
+	/** A tool that reads the settings when it is called, not when it was installed. */
 	private wrapTool(extension: OwnExtension, tool: OwnTool): OwnTool {
 		const execute = tool.execute;
 		return {
 			...tool,
-			execute: async (args, api, context) => execute(args, api, context, await this.extensionContext(extension))
+			execute: async (args, api, context) => {
+				const wrappedApi: OwnToolApi = {
+					...api,
+					agent: async (ctx) => ({
+						...(await api.agent(ctx)),
+						...(this.agentUrl === undefined ? {} : { url: this.agentUrl })
+					})
+				};
+				return execute(args, wrappedApi, context, await this.extensionConfig(extension));
+			}
 		};
 	}
 
-	/** A section that reads the context when it is rendered, on the same terms. */
+	/** A section that reads the settings when it is rendered, on the same terms. */
 	private wrapSection(extension: OwnExtension, section: OwnPromptSection): OwnPromptSection {
 		const render = section.render;
 		return {
 			...section,
-			render: async (input, context) => render(input, context, await this.extensionContext(extension))
+			render: async (input, context) =>
+				render(
+					{
+						...input,
+						agent: { ...input.agent, ...(this.agentUrl === undefined ? {} : { url: this.agentUrl }) }
+					},
+					context,
+					await this.extensionConfig(extension)
+				)
 		};
 	}
 
@@ -551,7 +584,8 @@ export class PackageExtensions {
 	 * webhook URL it registers or a link it writes needs it, so this is where the
 	 * address becomes known: `routes.ts` calls it with the origin of a request
 	 * that got past the token gate, before the request's work runs, and every
-	 * tool or section called afterwards reads it as `ext.agent.url`.
+	 * tool or section called afterwards reads it as `api.agent(context).url` or
+	 * `input.agent.url`.
 	 *
 	 * Nothing else happens here: there is no hook to re-call and no switch list
 	 * to read, so an address that changes costs one assignment whether the
@@ -768,7 +802,7 @@ export async function extensionResponse(
 	}
 	const config = await extensions.config(name);
 	try {
-		const answer = await handle(request, { config, subpath, run: hooks.run, waitUntil: hooks.waitUntil });
+		const answer = await handle(request, { subpath, run: hooks.run, waitUntil: hooks.waitUntil }, config);
 		if (answer instanceof Response) return answer;
 		return Response.json({ error: "the extension's fetch returned no Response" }, { status: 500 });
 	} catch (error) {

@@ -3,11 +3,13 @@
 //   node test/extensions-test.mjs
 //  - PackageExtensions: 처음 실린 확장은 켜진 채 설치되고, 토글은 저장되어 재시작 뒤에도 남는다.
 //  - 래퍼: 설치 전에 도구의 execute(4번째 인자)와 섹션의 render(3번째 인자)를 감싸, 호출마다
-//    저장소에서 읽은 설정과 주소를 넘긴다. 저장한 설정은 재설치 없이 다음 호출에 오고,
-//    저장소가 답하지 못하면 그 호출만 실패한다(확장은 설정 사본을 들고 있지 않다).
-//  - agentUrl: 요청이 보여 준 공개 주소가 ext.agent.url 로 도구·섹션에 가고, 로컬 헬스체크는
-//    공개 주소를 덮지 않는다(라우트→Agent 까지 확인). 주소 기록은 저장소를 읽지 않으므로
-//    저장소가 죽어 있어도 흔들리지 않는다.
+//    저장소에서 읽은 설정을 넘기고, api.agent(context) 와 input.agent 가 OwnAgent 를 돌려준다.
+//    저장한 설정은 재설치 없이 다음 호출에 오고, 저장소가 답하지 못하면 그 호출만 실패한다
+//    (확장은 설정 사본을 들고 있지 않다).
+//  - agentUrl: 요청이 보여 준 공개 주소가 api.agent(context).url · input.agent.url 로 도구·섹션에
+//    가고, 로컬 헬스체크는 공개 주소를 덮지 않는다(라우트→Agent 까지 확인). 주소 기록은
+//    저장소를 읽지 않으므로 저장소가 죽어 있어도 흔들리지 않는다. fetch 는 설정을 3번째 인자로
+//    받고 ctx(ExtensionHttpContext)는 subpath·run·waitUntil 뿐이다.
 //  - GET /extensions: 패키지 확장과 MCP 서버가 `kind` 로 구분된 한 목록으로 온다.
 //  - /_export → /_import: 확장 스위치가 스냅샷을 따라 옮겨진다(이미 있으면 건너뛴다).
 //  - CLI --ext: 두 번 주면 배열이고, 생성한 엔트리가 확장을 런타임에 넘긴다(그리고 specifier 도 남긴다).
@@ -93,13 +95,14 @@ function settingsExtension(name = "hello") {
 			{ key: "apiKey", label: "API key", secret: true, placeholder: "sk-..." },
 			{ key: "channel", label: "Channel" }
 		],
-		fetch: async (request, context) =>
+		fetch: async (request, context, config) =>
 			Response.json({
 				url: new URL(request.url).pathname,
 				method: request.method,
 				body: await request.text(),
 				subpath: context.subpath,
-				config: context.config
+				keys: Object.keys(context).sort(),
+				config
 			})
 	};
 }
@@ -118,8 +121,8 @@ function installed(registry) {
  * hands them: the saved settings, and where the agent is, read at call time.
  */
 function watchedExtension(name, seen) {
-	const record = (from, ext) =>
-		seen.push({ from, config: { ...(ext?.config ?? {}) }, agent: { ...(ext?.agent ?? {}) } });
+	const record = (from, config, agent) =>
+		seen.push({ from, config: { ...(config ?? {}) }, agent: { ...(agent ?? {}) } });
 	return {
 		...helloExtension(name),
 		config: [
@@ -131,23 +134,24 @@ function watchedExtension(name, seen) {
 				name: `${name}_tool`,
 				description: `says ${name} with its settings`,
 				parameters: { type: "object", properties: {} },
-				execute: async (args, api, context, ext) => {
-					record("tool", ext);
-					return { output: [{ type: "text", text: `${name}:${ext?.config.channel ?? ""}` }] };
+				execute: async (args, api, context, config) => {
+					const agent = await api.agent(context);
+					record("tool", config, agent);
+					return { output: [{ type: "text", text: `${name}:${config?.channel ?? ""}` }] };
 				}
 			})
 		],
 		sections: [
 			{
 				key: `${name}_section`,
-				render: (input, context, ext) => {
-					record("section", ext);
-					return `${name} at ${ext?.agent.url ?? "unknown"}`;
+				render: (input, context, config) => {
+					record("section", config, input.agent);
+					return `${name} at ${input.agent?.url ?? "unknown"}`;
 				}
 			}
 		],
-		fetch: async (request, context) =>
-			Response.json({ keys: Object.keys(context).sort(), config: context.config, subpath: context.subpath })
+		fetch: async (request, context, config) =>
+			Response.json({ keys: Object.keys(context).sort(), config, subpath: context.subpath })
 	};
 }
 
@@ -161,18 +165,28 @@ function sectionOf(registry, name) {
 	return registry.snapshot().sections().find((entry) => entry.section.key === name)?.section;
 }
 
-/** One call of a wrapped tool; the tools under test ignore `args`, `api` and the pi context. */
+/** The agent the fake `api.agent()` and `input.agent` answer with, before the wrapper adds `url`. */
+const baseAgent = {
+	thinkingLevel: "medium",
+	extensions: [],
+	tools: [],
+	callable: [],
+	deferred: [],
+	sections: []
+};
+
+/** One call of a wrapped tool; the tools under test ignore `args` and the pi context. */
 async function runTool(registry, name, args = {}) {
 	const tool = toolOf(registry, name);
 	if (tool === undefined) throw new Error(`no tool ${name}`);
-	return tool.execute(args, {}, {});
+	return tool.execute(args, { agent: async () => baseAgent }, {});
 }
 
-/** One render of a wrapped section; it ignores the input and the pi context too. */
+/** One render of a wrapped section; it ignores the pi context too. */
 async function renderSection(registry, name) {
 	const section = sectionOf(registry, name);
 	if (section === undefined) throw new Error(`no section ${name}`);
-	return section.render({}, {});
+	return section.render({ agent: baseAgent }, {});
 }
 
 // ── 스위치와 설치 ────────────────────────────────────────────────────────
@@ -379,9 +393,10 @@ async function renderSection(registry, name) {
 
 // ── 래퍼: 도구·섹션은 호출마다 설정과 주소를 받는다 ──────────────────────
 // `registry.install()` 전에 확장의 `tools`/`sections` 를 한 겹 감싸, `execute` 의
-// 4번째 · `render` 의 3번째 인자로 `{ config, agent }` 를 넘긴다. 값은 설치할
-// 때가 아니라 부를 때 저장소에서 읽으므로, 저장한 설정이 재설치나 훅 없이 다음
-// 호출에 그대로 온다.
+// 4번째 · `render` 의 3번째 인자로 설정을 넘기고, `api.agent(context)` 와
+// `input.agent` 에 `url` 을 얹은 `OwnAgent` 를 돌려준다. 설정은 설치할 때가 아니라
+// 부를 때 저장소에서 읽으므로, 저장한 설정이 재설치나 훅 없이 다음 호출에 그대로
+// 온다.
 {
 	setBundledExtensions([], []);
 	const store = new MemoryExtensionStore();
@@ -409,18 +424,27 @@ async function renderSection(registry, name) {
 		JSON.stringify(seen.at(-1))
 	);
 	check(
-		"도구가 받은 설정은 fetch 의 ctx.config 와 같은 값이다",
+		"도구가 받은 설정은 확장이 가진 설정과 같은 값이다",
 		JSON.stringify(seen[0].config) === JSON.stringify(await extensions.config("hello")),
 		JSON.stringify(seen[0].config)
 	);
 	check("선언하지 않은 키는 오지 않는다", !("nope" in seen[0].config), JSON.stringify(seen[0].config));
-	check("주소를 알기 전의 agent 는 비어 있다", JSON.stringify(seen[0].agent) === "{}", JSON.stringify(seen[0].agent));
+	check(
+		"주소를 알기 전의 api.agent() 에는 url 이 없고 원래 에이전트는 그대로다",
+		seen[0].agent.url === undefined && seen[0].agent.thinkingLevel === "medium",
+		JSON.stringify(seen[0].agent)
+	);
 
 	await renderSection(registry, "hello_section");
 	check(
 		"섹션은 3번째 인자로 같은 설정을 받는다",
 		seen.at(-1)?.from === "section" && JSON.stringify(seen.at(-1).config) === JSON.stringify(seen[0].config),
 		JSON.stringify(seen.at(-1))
+	);
+	check(
+		"섹션의 input.agent 는 원래 에이전트에 url 을 얹은 OwnAgent 다",
+		seen.at(-1).agent.thinkingLevel === "medium" && seen.at(-1).agent.url === undefined,
+		JSON.stringify(seen.at(-1).agent)
 	);
 
 	// A save reaches the next call: the row is read then, so nothing is reinstalled
@@ -594,9 +618,9 @@ async function renderSection(registry, name) {
 // ── 주소: 요청이 보여 준 origin 이 도구·섹션에 닿는다 ────────────────────
 // An extension cannot know at build time where its agent answers (a webhook URL
 // it registers, a link it writes), so the routes hand the agent each request's
-// origin and the wrapped tools and sections read it as `ext.agent.url` — the
-// address itself is only stored, so naming it costs no store read and cannot be
-// half-recorded by one.
+// origin and the wrapped tools and sections read it as `api.agent(context).url`
+// and `input.agent.url` — the address itself is only stored, so naming it costs
+// no store read and cannot be half-recorded by one.
 {
 	setBundledExtensions([], []);
 	const store = new MemoryExtensionStore();
@@ -612,8 +636,8 @@ async function renderSection(registry, name) {
 	await extensions.setAgentUrl("https://assist.example.com");
 	await runTool(registry, "hello_tool");
 	check(
-		"주소를 안 첫 호출이 ext.agent.url 로 받는다",
-		seen.at(-1).agent.url === "https://assist.example.com",
+		"주소를 안 첫 호출이 api.agent(context).url 로 받는다",
+		seen.at(-1).agent.url === "https://assist.example.com" && seen.at(-1).agent.thinkingLevel === "medium",
 		JSON.stringify(seen.at(-1))
 	);
 	check(
@@ -622,7 +646,11 @@ async function renderSection(registry, name) {
 		JSON.stringify(seen.at(-1).config)
 	);
 	await renderSection(registry, "hello_section");
-	check("섹션도 같은 주소를 받는다", seen.at(-1).agent.url === "https://assist.example.com", JSON.stringify(seen.at(-1)));
+	check(
+		"섹션은 input.agent.url 로 같은 주소를 받는다",
+		seen.at(-1)?.from === "section" && seen.at(-1).agent.url === "https://assist.example.com",
+		JSON.stringify(seen.at(-1))
+	);
 
 	await extensions.setAgentUrl("http://localhost:8787");
 	await runTool(registry, "hello_tool");
@@ -777,8 +805,9 @@ async function renderSection(registry, name) {
 	);
 
 	// `/ext/<name>` is open on purpose (a webhook verifies itself), so it must not
-	// be able to name the address either — and its own `fetch` context is still
-	// just the settings and the request, with no address of its own.
+	// be able to name the address either — and its own `fetch` context is just the
+	// request's `subpath`·`run`·`waitUntil`, with the settings passed separately and
+	// no address of its own.
 	const hooks = {
 		run: async (input) => ({ threadId: input.threadId, status: "done", text: `echo:${input.message}` }),
 		waitUntil: () => undefined
@@ -806,13 +835,13 @@ async function renderSection(registry, name) {
 		)
 	).json();
 	check(
-		"/ext 의 ctx 는 설정·하위경로·run·waitUntil 뿐이다",
-		JSON.stringify(routeAnswer.keys) === JSON.stringify(["config", "run", "subpath", "waitUntil"]),
+		"/ext 의 ctx(ExtensionHttpContext)는 하위경로·run·waitUntil 뿐이다",
+		JSON.stringify(routeAnswer.keys) === JSON.stringify(["run", "subpath", "waitUntil"]),
 		JSON.stringify(routeAnswer.keys)
 	);
 	check(
-		"/ext 의 ctx.config 는 도구가 받는 설정과 같은 값이다",
-		routeAnswer.config.channel === "#ops",
+		"/ext 의 fetch 는 3번째 인자로 도구가 받는 설정과 같은 값을 받는다",
+		routeAnswer.config.channel === "#ops" && routeAnswer.config.apiKey === "",
 		JSON.stringify(routeAnswer.config)
 	);
 	await runTool(hookRegistry, "routed_tool");
@@ -888,7 +917,14 @@ async function renderSection(registry, name) {
 		answer.ok && body.method === "POST" && body.body === "raw-body" && body.url === "/ext/hello/ping",
 		JSON.stringify(body)
 	);
-	check("fetch 의 ctx 에 설정과 하위 경로가 있다", body.subpath === "/ping" && body.config.apiKey === "s3cret" && body.config.channel === "#ops", JSON.stringify(body));
+	check(
+		"fetch 는 3번째 인자로 설정을, ctx 로 하위 경로만 받는다",
+		body.subpath === "/ping" &&
+			body.config.apiKey === "s3cret" &&
+			body.config.channel === "#ops" &&
+			JSON.stringify(body.keys) === JSON.stringify(["run", "subpath", "waitUntil"]),
+		JSON.stringify(body)
+	);
 
 	check("모르는 확장의 /ext 는 404", (await extensionResponse(extensions, "ghost", new Request("https://a/ext/ghost"), "", hooks)).status === 404);
 	check("fetch 가 없는 확장은 404", (await extensionResponse(extensions, "plain", new Request("https://a/ext/plain"), "", hooks)).status === 404);
@@ -1260,18 +1296,18 @@ export default defineExtension({
 			name: "hello_tool",
 			description: "says hello with its settings",
 			parameters: { type: "object", properties: {} },
-			execute: async (args, api, context, ext) => ({
-				output: [{ type: "text", text: \`hello from --ext:\${ext?.config.greeting ?? ""}\` }]
+			execute: async (args, api, context, config) => ({
+				output: [{ type: "text", text: \`hello from --ext:\${config?.greeting ?? ""}\` }]
 			})
 		})
 	],
-	fetch: async (request, ctx) =>
+	fetch: async (request, ctx, config) =>
 		Response.json({
 			url: new URL(request.url).pathname,
 			method: request.method,
 			body: await request.text(),
 			subpath: ctx.subpath,
-			config: ctx.config,
+			config,
 			contextKeys: Object.keys(ctx).sort()
 		})
 });
@@ -1393,12 +1429,13 @@ try {
 		JSON.stringify(pingBody)
 	);
 	check("설정을 저장하기 전에는 빈 값이다", pingBody.config.greeting === "" && pingBody.config.token === "", JSON.stringify(pingBody.config));
-	// `fetch` is unchanged: the settings and the request, with no address of its
-	// own — the request it arrived on is that address. The extension's tool is
-	// handed its context when it is called, which no route here needs to do.
+	// `fetch` gets the saved settings as its third argument and a context of
+	// `subpath`·`run`·`waitUntil` — no address of its own: the request it arrived
+	// on is that address. The extension's tool is handed its context when it is
+	// called, which no route here needs to do.
 	check(
-		"번들의 /ext ctx 에도 주소가 끼지 않았다",
-		JSON.stringify(pingBody.contextKeys) === JSON.stringify(["config", "run", "subpath", "waitUntil"]),
+		"번들의 /ext ctx(ExtensionHttpContext)에는 하위경로·run·waitUntil 뿐이다",
+		JSON.stringify(pingBody.contextKeys) === JSON.stringify(["run", "subpath", "waitUntil"]),
 		JSON.stringify(pingBody.contextKeys)
 	);
 	// The route is open — a webhook cannot carry the token — and it stays that:
@@ -1411,7 +1448,7 @@ try {
 	).json();
 	check(
 		"무인증 /ext 도 확장의 설정만 읽는다",
-		spoofedPing.config.greeting === "" && JSON.stringify(spoofedPing.contextKeys) === JSON.stringify(["config", "run", "subpath", "waitUntil"]),
+		spoofedPing.config.greeting === "" && JSON.stringify(spoofedPing.contextKeys) === JSON.stringify(["run", "subpath", "waitUntil"]),
 		JSON.stringify(spoofedPing)
 	);
 	const unknownExt = await fetch(`${a.url}/ext/nope/ping`);

@@ -102,10 +102,11 @@ export interface AgentApi {
 	extensionsState(): Promise<ExtensionsState>;
 	/**
 	 * Record the origin a request reached the agent on, before the request's work
-	 * runs: a package extension is told it as `context.agentUrl` (`extensions.ts`),
-	 * because where the agent answers is nothing it can know at build time. The
-	 * routes call it once a request is past the token gate, so the address is the
-	 * owner's and never an unauthenticated caller's.
+	 * runs: a package extension reads it as its agent's `url` —
+	 * `api.agent(context)` in a tool, `input.agent` in a section
+	 * (`extensions.ts`) — because where the agent answers is nothing it can know
+	 * at build time. The routes call it once a request is past the token gate,
+	 * so the address is the owner's and never an unauthenticated caller's.
 	 *
 	 * Optional: a runtime that hands the agent no extensions leaves it out, and
 	 * so does a test that only needs routes.
