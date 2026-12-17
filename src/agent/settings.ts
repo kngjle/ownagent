@@ -269,7 +269,8 @@ export class ModelSettings {
 		const next: ProviderRecord = { enabled: needsKey && apiKey === "" ? false : enabled, apiKey };
 		await this.save({
 			providers: { ...this.current.providers, [provider]: next },
-			defaultModel: this.current.defaultModel
+			defaultModel: this.current.defaultModel,
+			maxTurns: this.current.maxTurns
 		});
 		return this.view();
 	}
@@ -281,7 +282,7 @@ export class ModelSettings {
 		if (this.options.catalog.resolve(id) === undefined) {
 			throw new Error(`Unknown model ${JSON.stringify(id)}: switch on a provider it runs on first.`);
 		}
-		await this.save({ providers: this.current.providers, defaultModel: id });
+		await this.save({ providers: this.current.providers, defaultModel: id, maxTurns: this.current.maxTurns });
 		return this.view();
 	}
 

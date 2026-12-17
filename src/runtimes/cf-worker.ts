@@ -163,6 +163,13 @@ function workerApi(env: Env): AgentApi {
 		// The run itself stays in the object: its `ctx.waitUntil` is what keeps it
 		// going once the Worker has answered, so this is RPC that returns at once.
 		startRun: (run) => agentFor(env).startRun(run),
+		setMaxTurns: async (maxTurns: number | null): Promise<SettingsView> => {
+			const agent = agentFor(env);
+			const view = await agent.agent.setMaxTurns(maxTurns);
+			// Update the harness defaults for new conversations
+			agent.defaults.maxTurns = maxTurns;
+			return view;
+		},
 		// A subscription is a stream, so it goes through the object's `fetch()`
 		// like a run's answer does; the request's abort signal follows the client.
 		subscribeThread: (id, signal) =>

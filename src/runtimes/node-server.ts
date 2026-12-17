@@ -261,7 +261,7 @@ export async function startAgentServer(options: AgentServerOptions): Promise<Age
 			});
 		background.add(tracked);
 	};
-	const api = nodeApi(agent, mcp, waitUntil);
+	const api = nodeApi(agent, mcp, waitUntil, harness);
 	const ownership: OwnershipApi = {
 		export: () =>
 			exportSnapshot(options.runtime, {
@@ -370,7 +370,8 @@ function listen(server: Server, port: number, host: string): Promise<void> {
 function nodeApi(
 	agent: Agent,
 	mcp: Mcp,
-	waitUntil: (work: Promise<unknown>) => void
+	waitUntil: (work: Promise<unknown>) => void,
+	harness: Harness
 ): AgentApi {
 	const extensions = async () => extensionsState(await agent.extensionState(), await mcp.state());
 	return {
@@ -378,6 +379,14 @@ function nodeApi(
 		providerSettings: () => agent.providerSettings(),
 		setProvider: (id: string, change: ProviderChange): Promise<SettingsView> => agent.setProvider(id, change),
 		setDefaultModel: (model: string) => agent.setDefaultModel(model),
+		setMaxTurns: async (maxTurns: number | null): Promise<SettingsView> => {
+			const view = await agent.setMaxTurns(maxTurns);
+			// Update the harness defaults for new conversations
+			if (harness.defaults !== undefined) {
+				harness.defaults.maxTurns = maxTurns;
+			}
+			return view;
+		},
 		listThreads: () => agent.listThreads(),
 		extensionsState: extensions,
 		toggleExtension: async (name, enabled) => {

@@ -1646,15 +1646,15 @@ function loadModels(){
         syncCustomField();
       }
     });
-  }).catch(function(){});
-  
-  // Also load maxTurns setting
-  return fetch("/settings",{headers:headers()}).then(function(r){
-    if(r.ok)return r.json().then(function(s){
-      if(s.maxTurns!==undefined && maxTurnsInput){
-        maxTurnsInput.value = s.maxTurns === null ? "" : s.maxTurns;
-      }
-    });
+  }).then(function(){
+    // Also load maxTurns setting after models load
+    return fetch("/settings",{headers:headers()}).then(function(r){
+      if(r.ok)return r.json().then(function(s){
+        if(s.maxTurns!==undefined && maxTurnsInput){
+          maxTurnsInput.value = s.maxTurns === null ? "" : s.maxTurns;
+        }
+      });
+    }).catch(function(){});
   }).catch(function(){});
 }
 /* Enter in the custom field is its whole gesture: the id is applied, saved and
