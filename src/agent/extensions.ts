@@ -23,10 +23,11 @@
  * remote MCP servers in `mcp.ts` — as one list, which is what the UI draws.
  *
  * An `ownagent` extension may also ask its owner for settings (`config`),
- * receive them as the last argument of its tools, sections and `fetch`, and
- * bring its own HTTP routes (`fetch`, answered under `/ext/<name>`); the agent
- * its tools and sections see also carries the origin it answers on (`url`), and
- * a plain pi-durable `Extension` brings none of these and works as it always did.
+ * read them on the object each hook is handed — `api.config` in a tool,
+ * `input.config` in a section, `ctx.config` in `fetch` — and bring its own HTTP
+ * routes (`fetch`, answered under `/ext/<name>`); the agent its tools and
+ * sections see also carries the origin it answers on (`url`), and a plain
+ * pi-durable `Extension` brings none of these and works as it always did.
  */
 import type { Context } from "@earendil-works/chord/context";
 import type {
@@ -62,8 +63,14 @@ export interface ExtensionConfigField {
 /**
  * A conversation's agent as an `ownagent` extension sees it: pi-durable's
  * `Agent`, and where the agent is.
+ *
+ * The tool parameter is left open (`ToolRegistration<any>`) so a plain
+ * pi-durable extension typed for its own tool parameters
+ * (`Extension<ToolRegistration<Schema<…>>>`, as the built-ins are) still fits
+ * `OwnExtension`: its section gets an `OwnPromptInput` whose extra `config` a
+ * `PromptInput` does not have, so the parameter has to fit the other way too.
  */
-export interface OwnAgent extends Agent {
+export interface OwnAgent extends Agent<ToolRegistration<any>> {
 	/**
 	 * The origin the agent answered a request on — `https://assist.example.com`,
 	 * no trailing slash — as the last request past the token gate showed it: the
@@ -85,59 +92,68 @@ export interface OwnAgent extends Agent {
 	readonly url?: string;
 }
 
-/** `ToolRegistration["execute"]`'s parameters, named here so the last one can be added. */
+/** `ToolRegistration["execute"]`'s parameters, named here so the `api` one can be narrowed. */
 type ToolExecute = ToolRegistration["execute"];
-/** `PromptSection["render"]`'s parameters, named here so the last one can be added. */
+/** `PromptSection["render"]`'s parameters, named here so the `input` one can be narrowed. */
 type SectionRender = PromptSection["render"];
 
 /**
  * The `api` a tool's `execute()` is handed: pi-durable's `ToolExecutionApi`,
- * whose `agent(context)` answers with an `OwnAgent` — the agent, and where it is.
+ * whose `config` is the extension's saved settings and whose `agent(context)`
+ * answers with an `OwnAgent` — the agent, and where it is.
  */
 export interface OwnToolApi extends ToolExecutionApi {
+	/**
+	 * The extension's saved settings, secrets included, read from the store at
+	 * the moment of the call (`{}` when the extension declares none).
+	 */
+	readonly config: Readonly<Record<string, string>>;
 	agent(context: Context): Promise<OwnAgent>;
 }
 
 /**
  * A tool an `ownagent` extension brings: pi-durable's `ToolRegistration`, whose
- * `execute()` receives an `OwnToolApi` and, as an optional fourth argument, the
- * extension's saved settings.
+ * `execute()` receives an `OwnToolApi` — the agent api with this extension's
+ * saved settings as `api.config`.
  *
  * The settings are read from the extension store at the moment of the call, so
  * a tool sees a setting the owner saved a moment ago without the extension
- * being reinstalled, and never a stale copy. `config` is optional, and a
- * three-parameter `execute` is a four-parameter one that ignores it, so a plain
- * pi-durable tool — `defineTool()`'s, or a package's — is an `OwnTool` already
- * and nothing about it changes.
+ * being reinstalled, and never a stale copy. A plain pi-durable tool —
+ * `defineTool()`'s, or a package's — is an `OwnTool` already (it simply does
+ * not read `api.config`) and nothing about it changes.
  */
 export type OwnTool = Omit<ToolRegistration, "execute"> & {
 	execute(
 		args: Parameters<ToolExecute>[0],
 		api: OwnToolApi,
-		context: Parameters<ToolExecute>[2],
-		config?: Readonly<Record<string, string>>
+		context: Parameters<ToolExecute>[2]
 	): ReturnType<ToolExecute>;
 };
 
 /**
  * The `input` a section's `render()` is handed: pi-durable's `PromptInput`,
- * whose `agent` is an `OwnAgent` — the agent, and where it is.
+ * whose `agent` is an `OwnAgent` — the agent, and where it is — and whose
+ * `config` is the extension's saved settings.
  */
 export type OwnPromptInput = Omit<PromptInput, "agent"> & {
 	readonly agent: OwnAgent;
+	/**
+	 * The extension's saved settings, secrets included, read from the store at
+	 * the moment of the render (`{}` when the extension declares none).
+	 */
+	readonly config: Readonly<Record<string, string>>;
 };
 
 /**
  * A prompt section an `ownagent` extension brings: pi-durable's `PromptSection`,
- * whose `render()` receives an `OwnPromptInput` and, as an optional third
- * argument, the extension's saved settings — read at the moment of the render,
- * on the same terms as an `OwnTool`'s.
+ * whose `render()` receives an `OwnPromptInput` — the agent, and where it is,
+ * with the extension's saved settings as `input.config` — read at the moment of
+ * the render, on the same terms as an `OwnTool`'s.
  */
 export type OwnPromptSection = Omit<PromptSection, "render"> & {
 	render(
 		input: OwnPromptInput,
-		context: Parameters<SectionRender>[1],
-		config?: Readonly<Record<string, string>>
+		context: Parameters<SectionRender>[1]
 	): ReturnType<SectionRender>;
 };
 
@@ -164,6 +180,11 @@ export interface ExtensionHttpContext {
 	 * or the Node server's log-the-error-and-keep-going.
 	 */
 	waitUntil(promise: Promise<unknown>): void;
+	/**
+	 * The extension's saved settings, secrets included, read from the store at
+	 * the moment of the request (`{}` when the extension declares none).
+	 */
+	readonly config: Readonly<Record<string, string>>;
 }
 
 /**
@@ -178,30 +199,25 @@ export interface OwnExtension extends Extension {
 	readonly config?: readonly ExtensionConfigField[];
 	/**
 	 * This extension's tools, whose `execute()` receives an `api` whose
-	 * `agent(context)` answers an `OwnAgent` (with `url`) and the saved settings
-	 * as an optional fourth argument. The agent wraps them as they are installed,
-	 * so the settings are read from the store on every call — a tool never holds
-	 * a stale setting.
+	 * `agent(context)` answers an `OwnAgent` (with `url`) and whose `config` is
+	 * the saved settings. The agent wraps them as they are installed, so the
+	 * settings are read from the store on every call — a tool never holds a
+	 * stale setting.
 	 */
 	readonly tools?: readonly OwnTool[];
 	/**
 	 * This extension's prompt sections, whose `render()` receives an
-	 * `OwnPromptInput` (with `agent.url`) and the saved settings as an optional
-	 * third argument, read fresh on every render.
+	 * `OwnPromptInput` (with `agent.url` and `config`), read fresh on every render.
 	 */
 	readonly sections?: readonly OwnPromptSection[];
 	/**
 	 * Answer a request under `/ext/<name>`. The request arrives as it was sent
 	 * (URL, headers and body untouched), because a webhook's signature is over
 	 * exactly those bytes. Not behind `AUTH_TOKEN`: the handler verifies its own
-	 * caller. The saved settings come as the third argument, read fresh on every
+	 * caller. The saved settings come as `context.config`, read fresh on every
 	 * request.
 	 */
-	fetch?: (
-		request: Request,
-		context: ExtensionHttpContext,
-		config?: Readonly<Record<string, string>>
-	) => Promise<Response> | Response;
+	fetch?: (request: Request, context: ExtensionHttpContext) => Promise<Response> | Response;
 }
 
 /** One bundled extension, as `GET /extensions` reports it. */
@@ -342,7 +358,7 @@ export function extensionConfigText(config: Readonly<Record<string, string>> | u
 /**
  * A row's saved settings as the extension's own code reads them: the fields it
  * declares, an unsaved one empty, and no key it does not declare. This is the
- * value a tool, a section and `fetch` get as their last argument.
+ * value a tool, a section and `fetch` read as `config`.
  */
 function declaredConfig(
 	extension: OwnExtension,
@@ -503,7 +519,7 @@ export class PackageExtensions {
 
 	/**
 	 * What one call of an extension's tool, section or `fetch` is handed as its
-	 * last argument: the settings as the store holds them now (`{}` when the
+	 * `config`: the settings as the store holds them now (`{}` when the
 	 * extension declares none).
 	 *
 	 * The row is read on every call rather than cached (`mcp.ts` reads its servers
@@ -525,9 +541,9 @@ export class PackageExtensions {
 	 *
 	 * Only the extension that is installed is wrapped — `find()`, `state()` and
 	 * `extensionResponse()` keep the object the build carries — because the
-	 * wrapper is where the settings come from, and a plain `ToolRegistration` or
-	 * `PromptSection` (three-parameter `execute`, two-parameter `render`) is
-	 * installed exactly as it was when neither is declared.
+	 * wrapper is where the settings come from. It wraps every listed tool and
+	 * section and hands each the extension's `config`; a plain pi-durable one
+	 * (three-parameter `execute`, two-parameter `render`) simply ignores it.
 	 */
 	private wrap(extension: OwnExtension): OwnExtension {
 		const tools = extension.tools;
@@ -550,12 +566,13 @@ export class PackageExtensions {
 			execute: async (args, api, context) => {
 				const wrappedApi: OwnToolApi = {
 					...api,
+					config: await this.extensionConfig(extension),
 					agent: async (ctx) => ({
 						...(await api.agent(ctx)),
 						...(this.agentUrl === undefined ? {} : { url: this.agentUrl })
 					})
 				};
-				return execute(args, wrappedApi, context, await this.extensionConfig(extension));
+				return execute(args, wrappedApi, context);
 			}
 		};
 	}
@@ -569,10 +586,10 @@ export class PackageExtensions {
 				render(
 					{
 						...input,
-						agent: { ...input.agent, ...(this.agentUrl === undefined ? {} : { url: this.agentUrl }) }
+						agent: { ...input.agent, ...(this.agentUrl === undefined ? {} : { url: this.agentUrl }) },
+						config: await this.extensionConfig(extension)
 					},
-					context,
-					await this.extensionConfig(extension)
+					context
 				)
 		};
 	}
@@ -802,7 +819,10 @@ export async function extensionResponse(
 	}
 	const config = await extensions.config(name);
 	try {
-		const answer = await handle(request, { subpath, run: hooks.run, waitUntil: hooks.waitUntil }, config);
+		const answer = await handle(
+			request,
+			{ subpath, run: hooks.run, waitUntil: hooks.waitUntil, config }
+		);
 		if (answer instanceof Response) return answer;
 		return Response.json({ error: "the extension's fetch returned no Response" }, { status: 500 });
 	} catch (error) {

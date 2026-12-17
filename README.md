@@ -408,8 +408,8 @@ export default {
   tools: [
     {
       ...postTool,
-      execute: async (args, api, context, config) => {   // config: the saved settings
-        const { apiKey, channel } = config;
+      execute: async (args, api, context) => {           // api.config: the saved settings
+        const { apiKey, channel } = api.config;
         const agent = await api.agent(context);          // the agent, and where it is
         const webhook = `${agent.url}/ext/mine/hook`;    // once a request has shown it
         …
@@ -419,12 +419,12 @@ export default {
   sections: [
     {
       key: "mine",
-      render: (input, context, config) =>             // input.agent.url is where the agent is
-        `post webhook: ${input.agent.url}/ext/mine/hook (${config.channel})`
+      render: (input, context) =>             // input.agent.url is where the agent is
+        `post webhook: ${input.agent.url}/ext/mine/hook (${input.config.channel})`
     }
   ],
-  fetch: async (request, ctx, config) => {   // /ext/<name>/… , with the request as it was sent
-    const { apiKey } = config;               // the same saved settings, as the third argument
+  fetch: async (request, ctx) => {   // /ext/<name>/… , with the request as it was sent
+    const { apiKey } = ctx.config;   // the same saved settings, on the context
     const detail = await ctx.run({ threadId: "inbox", message: request.headers.get("X-Text") ?? "" });
     ctx.waitUntil(sendReceipt(detail.text));   // background work the runtime keeps alive
     return Response.json({ ok: true });
@@ -432,12 +432,13 @@ export default {
 };
 ```
 
-- `config` — the optional fourth argument of a tool's `execute()`, the third of a section's
-  `render()` and the third of a `fetch` handler — is every saved setting, secrets included, read
-  from the database at the moment of the call. A setting the owner saves is on the next call
-  already, with no reinstall and no copy to keep in step; a tool that takes no argument is
-  unchanged. `GET /extensions` still shows non-secret values and only whether a secret is saved, so
-  a key never travels back to a browser.
+- `config` — travels on the object each hook is already handed: `api.config` of a tool's
+  `execute()`, `input.config` of a section's `render()`, and `ctx.config` of `fetch`. It is every
+  saved setting, secrets included, read from the database at the moment of the call. A setting the
+  owner saves is on the next call already, with no reinstall and no copy to keep in step; it is
+  always present (`{}` when the extension declares no setting), and a plain `pi-durable` tool,
+  section or `fetch` that ignores it is unchanged. `GET /extensions` still shows non-secret values
+  and only whether a secret is saved, so a key never travels back to a browser.
 - Where the agent is travels on the agent a tool or a section sees: a tool reads
   `api.agent(context).url` (the `api` is an `OwnToolApi`, pi-durable's `ToolExecutionApi` whose
   `agent()` answers an `OwnAgent` with `url`), and a section reads `input.agent.url` (an
@@ -449,8 +450,8 @@ export default {
   whoever your signature check lets in — the address stays the owner's. It is absent until a request
   has arrived (a start-up install knows no address yet), and a local call (`http://127.0.0.1:8787`)
   never takes the place of a public one a real caller showed.
-- `fetch`'s context (`ExtensionHttpContext`) is `{ subpath, run, waitUntil }`; its settings come as
-  the third argument, the same object the tools see. It gets no address of its own: the request it
+- `fetch`'s context (`ExtensionHttpContext`) is `{ subpath, run, waitUntil, config }`; its settings
+  are `ctx.config`, the same object the tools see. It gets no address of its own: the request it
   was called on is that address.
 - `ctx.run()` puts a message on a thread and returns `{ threadId, status, text, reason?, model? }` —
   the same thread mapping and model choice `POST /run` uses: the default model and the keys saved in
