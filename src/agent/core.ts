@@ -31,7 +31,7 @@ import {
 	type BuiltinExtension,
 	type ExtensionRunResult,
 	type ExtensionStore,
-	type OwnExtension,
+	type Extension,
 	type PackageExtensionInfo
 } from "./extensions.ts";
 import type { ModelInfo } from "./models.ts";
@@ -199,7 +199,7 @@ export interface AgentOptions {
 	 * Left out, the agent carries none.
 	 */
 	extensions?: {
-		readonly bundled: readonly OwnExtension[];
+		readonly bundled: readonly Extension[];
 		readonly builtins?: readonly BuiltinExtension[];
 		readonly store: ExtensionStore;
 		readonly registry: Registry;

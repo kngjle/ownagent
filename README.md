@@ -440,9 +440,9 @@ export default {
   section or `fetch` that ignores it is unchanged. `GET /extensions` still shows non-secret values
   and only whether a secret is saved, so a key never travels back to a browser.
 - Where the agent is travels on the agent a tool or a section sees: a tool reads
-  `api.agent(context).url` (the `api` is an `OwnToolApi`, pi-durable's `ToolExecutionApi` whose
-  `agent()` answers an `OwnAgent` with `url`), and a section reads `input.agent.url` (an
-  `OwnPromptInput`). It is the origin the last request through the token gate reached it on
+  `api.agent(context).url` (the `api` is a `ToolApi`, pi-durable's `ToolExecutionApi` whose
+  `agent()` answers an `AgentSnapshot` with `url`), and a section reads `input.agent.url` (a
+  `PromptInput`). It is the origin the last request through the token gate reached it on
   (`https://myagent.xxx.workers.dev`), or what `X-Forwarded-Proto` and `X-Forwarded-Host` say when
   it sits behind a reverse proxy — the address a webhook URL or a link is built from, which nothing
   in the build can know. Only such a request names it: one without the token answers 401 as before

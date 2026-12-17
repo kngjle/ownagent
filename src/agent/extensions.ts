@@ -34,9 +34,9 @@
 import type { Context } from "@earendil-works/chord/context";
 import type {
 	Agent,
-	Extension,
-	PromptInput,
-	PromptSection,
+	Extension as PiExtension,
+	PromptInput as PiPromptInput,
+	PromptSection as PiPromptSection,
 	Registry,
 	ToolExecutionApi,
 	ToolRegistration
@@ -67,12 +67,13 @@ export interface ExtensionConfigField {
  * `Agent`, and where the agent is.
  *
  * The tool parameter is left open (`ToolRegistration<any>`) so a plain
- * pi-durable extension typed for its own tool parameters
- * (`Extension<ToolRegistration<Schema<…>>>`, as the built-ins are) still fits
- * `OwnExtension`: its section gets an `OwnPromptInput` whose extra `config` a
- * `PromptInput` does not have, so the parameter has to fit the other way too.
+ * pi-durable extension typed for its own tool parameters (pi-durable's
+ * `Extension<ToolRegistration<Schema<…>>>`, as the built-ins are) still fits
+ * `Extension`: its section gets a `PromptInput` whose extra `config` a
+ * pi-durable `PromptInput` does not have, so the parameter has to fit the other
+ * way too.
  */
-export interface OwnAgent extends Agent<ToolRegistration<any>> {
+export interface AgentSnapshot extends Agent<ToolRegistration<any>> {
 	/**
 	 * The origin the agent answered a request on — `https://assist.example.com`,
 	 * no trailing slash — as the last request past the token gate showed it: the
@@ -100,49 +101,49 @@ export interface OwnAgent extends Agent<ToolRegistration<any>> {
 
 /** `ToolRegistration["execute"]`'s parameters, named here so the `api` one can be narrowed. */
 type ToolExecute = ToolRegistration["execute"];
-/** `PromptSection["render"]`'s parameters, named here so the `input` one can be narrowed. */
-type SectionRender = PromptSection["render"];
+/** pi-durable `PromptSection`'s `render` parameters, named here so the `input` one can be narrowed. */
+type SectionRender = PiPromptSection["render"];
 
 /**
  * The `api` a tool's `execute()` is handed: pi-durable's `ToolExecutionApi`,
  * whose `config` is the extension's saved settings and whose `agent(context)`
- * answers with an `OwnAgent` — the agent, and where it is.
+ * answers with an `AgentSnapshot` — the agent, and where it is.
  */
-export interface OwnToolApi extends ToolExecutionApi {
+export interface ToolApi extends ToolExecutionApi {
 	/**
 	 * The extension's saved settings, secrets included, read from the store at
 	 * the moment of the call (`{}` when the extension declares none).
 	 */
 	readonly config: Readonly<Record<string, string>>;
-	agent(context: Context): Promise<OwnAgent>;
+	agent(context: Context): Promise<AgentSnapshot>;
 }
 
 /**
  * A tool an `ownagent` extension brings: pi-durable's `ToolRegistration`, whose
- * `execute()` receives an `OwnToolApi` — the agent api with this extension's
+ * `execute()` receives a `ToolApi` — the agent api with this extension's
  * saved settings as `api.config`.
  *
  * The settings are read from the extension store at the moment of the call, so
  * a tool sees a setting the owner saved a moment ago without the extension
  * being reinstalled, and never a stale copy. A plain pi-durable tool —
- * `defineTool()`'s, or a package's — is an `OwnTool` already (it simply does
+ * `defineTool()`'s, or a package's — is a `Tool` already (it simply does
  * not read `api.config`) and nothing about it changes.
  */
-export type OwnTool = Omit<ToolRegistration, "execute"> & {
+export type Tool = Omit<ToolRegistration, "execute"> & {
 	execute(
 		args: Parameters<ToolExecute>[0],
-		api: OwnToolApi,
+		api: ToolApi,
 		context: Parameters<ToolExecute>[2]
 	): ReturnType<ToolExecute>;
 };
 
 /**
  * The `input` a section's `render()` is handed: pi-durable's `PromptInput`,
- * whose `agent` is an `OwnAgent` — the agent, and where it is — and whose
+ * whose `agent` is an `AgentSnapshot` — the agent, and where it is — and whose
  * `config` is the extension's saved settings.
  */
-export type OwnPromptInput = Omit<PromptInput, "agent"> & {
-	readonly agent: OwnAgent;
+export type PromptInput = Omit<PiPromptInput, "agent"> & {
+	readonly agent: AgentSnapshot;
 	/**
 	 * The extension's saved settings, secrets included, read from the store at
 	 * the moment of the render (`{}` when the extension declares none).
@@ -152,13 +153,13 @@ export type OwnPromptInput = Omit<PromptInput, "agent"> & {
 
 /**
  * A prompt section an `ownagent` extension brings: pi-durable's `PromptSection`,
- * whose `render()` receives an `OwnPromptInput` — the agent, and where it is,
+ * whose `render()` receives a `PromptInput` — the agent, and where it is,
  * with the extension's saved settings as `input.config` — read at the moment of
- * the render, on the same terms as an `OwnTool`'s.
+ * the render, on the same terms as a `Tool`'s.
  */
-export type OwnPromptSection = Omit<PromptSection, "render"> & {
+export type PromptSection = Omit<PiPromptSection, "render"> & {
 	render(
-		input: OwnPromptInput,
+		input: PromptInput,
 		context: Parameters<SectionRender>[1]
 	): ReturnType<SectionRender>;
 };
@@ -197,25 +198,25 @@ export interface ExtensionHttpContext {
  * A bundled extension as `ownagent` carries it: pi-durable's `Extension`, and —
  * all optional — the settings its owner fills in, which its tools, sections
  * and `fetch` receive on every call, and the HTTP routes under `/ext/<name>`. A
- * plain `Extension` (such as `pi-durable-sprites`) is one of these already,
- * with none of them.
+ * plain pi-durable `Extension` (such as `pi-durable-sprites`) is one of these
+ * already, with none of them.
  */
-export interface OwnExtension extends Extension {
+export interface Extension extends PiExtension {
 	/** The settings the Extensions drawer asks for. */
 	readonly config?: readonly ExtensionConfigField[];
 	/**
 	 * This extension's tools, whose `execute()` receives an `api` whose
-	 * `agent(context)` answers an `OwnAgent` (with `url`) and whose `config` is
+	 * `agent(context)` answers an `AgentSnapshot` (with `url`) and whose `config` is
 	 * the saved settings. The agent wraps them as they are installed, so the
 	 * settings are read from the store on every call — a tool never holds a
 	 * stale setting.
 	 */
-	readonly tools?: readonly OwnTool[];
+	readonly tools?: readonly Tool[];
 	/**
 	 * This extension's prompt sections, whose `render()` receives an
-	 * `OwnPromptInput` (with `agent.url` and `config`), read fresh on every render.
+	 * `PromptInput` (with `agent.url` and `config`), read fresh on every render.
 	 */
-	readonly sections?: readonly OwnPromptSection[];
+	readonly sections?: readonly PromptSection[];
 	/**
 	 * Answer a request under `/ext/<name>`. The request arrives as it was sent
 	 * (URL, headers and body untouched), because a webhook's signature is over
@@ -262,14 +263,14 @@ export interface PackageExtensionInfo {
  * differs (off, not on).
  */
 export interface BuiltinExtension {
-	readonly extension: OwnExtension;
+	readonly extension: Extension;
 	/** One line about the tools it brings, shown beside its name in the drawer. */
 	readonly description?: string;
 }
 
 /** One extension this build can switch: a `--ext` one, or a built-in. */
 interface SwitchableExtension {
-	readonly extension: OwnExtension;
+	readonly extension: Extension;
 	/** `--ext` extensions only: the specifier the build recorded. */
 	readonly specifier: string;
 	readonly builtin: boolean;
@@ -367,7 +368,7 @@ export function extensionConfigText(config: Readonly<Record<string, string>> | u
  * value a tool, a section and `fetch` read as `config`.
  */
 function declaredConfig(
-	extension: OwnExtension,
+	extension: Extension,
 	stored: Readonly<Record<string, string>>
 ): Record<string, string> {
 	const config: Record<string, string> = {};
@@ -503,7 +504,7 @@ export class PackageExtensions {
 	private readonly agentUrl: () => string | undefined;
 
 	constructor(input: {
-		readonly bundled: readonly OwnExtension[];
+		readonly bundled: readonly Extension[];
 		/** The runtime's own extensions (pi-durable built-ins); a name `--ext` already carries is skipped. */
 		readonly builtins?: readonly BuiltinExtension[];
 		readonly store: ExtensionStore;
@@ -534,7 +535,7 @@ export class PackageExtensions {
 	}
 
 	/** The bundled extension with this name, when the build carries one. */
-	find(name: string): OwnExtension | undefined {
+	find(name: string): Extension | undefined {
 		return this.entries.find((entry) => entry.extension.name === name)?.extension;
 	}
 
@@ -549,7 +550,7 @@ export class PackageExtensions {
 	 * database. An extension that declares no setting has nothing to read, and its
 	 * calls cost no lookup.
 	 */
-	private async extensionConfig(extension: OwnExtension): Promise<Readonly<Record<string, string>>> {
+	private async extensionConfig(extension: Extension): Promise<Readonly<Record<string, string>>> {
 		if ((extension.config ?? []).length === 0) return {};
 		const row = await this.store.get(extension.name);
 		return declaredConfig(extension, parseExtensionConfig(row?.config));
@@ -557,7 +558,7 @@ export class PackageExtensions {
 
 	/**
 	 * The extension as the registry gets it: its tools and sections wrapped, so
-	 * each call is handed this extension's saved settings and an `OwnAgent` that
+	 * each call is handed this extension's saved settings and an `AgentSnapshot` that
 	 * carries where the agent is.
 	 *
 	 * Only the extension that is installed is wrapped — `find()`, `state()` and
@@ -566,7 +567,7 @@ export class PackageExtensions {
 	 * section and hands each the extension's `config`; a plain pi-durable one
 	 * (three-parameter `execute`, two-parameter `render`) simply ignores it.
 	 */
-	private wrap(extension: OwnExtension): OwnExtension {
+	private wrap(extension: Extension): Extension {
 		const tools = extension.tools;
 		const sections = extension.sections;
 		if (tools === undefined && sections === undefined) return extension;
@@ -580,12 +581,12 @@ export class PackageExtensions {
 	}
 
 	/** A tool that reads the settings and the address when it is called, not when it was installed. */
-	private wrapTool(extension: OwnExtension, tool: OwnTool): OwnTool {
+	private wrapTool(extension: Extension, tool: Tool): Tool {
 		const execute = tool.execute;
 		return {
 			...tool,
 			execute: async (args, api, context) => {
-				const wrappedApi: OwnToolApi = {
+				const wrappedApi: ToolApi = {
 					...api,
 					config: await this.extensionConfig(extension),
 					agent: async (ctx) => {
@@ -604,7 +605,7 @@ export class PackageExtensions {
 	}
 
 	/** A section that reads the settings and the address when it is rendered, on the same terms. */
-	private wrapSection(extension: OwnExtension, section: OwnPromptSection): OwnPromptSection {
+	private wrapSection(extension: Extension, section: PromptSection): PromptSection {
 		const render = section.render;
 		return {
 			...section,
@@ -754,7 +755,7 @@ export class PackageExtensions {
 		return this.state();
 	}
 
-	private require(name: string): OwnExtension {
+	private require(name: string): Extension {
 		const extension = this.find(name);
 		if (extension === undefined) throw new Error(`Unknown package extension ${JSON.stringify(name)}.`);
 		return extension;
@@ -847,14 +848,14 @@ const BUNDLED_KEY = "__ownagentExtensions";
 const SPECS_KEY = "__ownagentExtensionSpecs";
 
 /** An extension module's namespace, or the extension itself, as a bundle entry writes it. */
-function extensionOf(value: unknown): OwnExtension | undefined {
+function extensionOf(value: unknown): Extension | undefined {
 	if (typeof value !== "object" || value === null) return undefined;
 	const namespace = value as { name?: unknown; default?: unknown; extension?: unknown };
-	if (typeof namespace.name === "string" && namespace.name !== "") return namespace as unknown as OwnExtension;
+	if (typeof namespace.name === "string" && namespace.name !== "") return namespace as unknown as Extension;
 	for (const candidate of [namespace.default, namespace.extension]) {
 		if (typeof candidate === "object" && candidate !== null) {
 			const named = (candidate as { name?: unknown }).name;
-			if (typeof named === "string" && named !== "") return candidate as OwnExtension;
+			if (typeof named === "string" && named !== "") return candidate as Extension;
 		}
 	}
 	return undefined;
@@ -865,10 +866,10 @@ function extensionOf(value: unknown): OwnExtension | undefined {
  * put on `globalThis` before the runtime started. A bundle without `--ext` finds
  * nothing and carries none.
  */
-export function bundledExtensions(): readonly OwnExtension[] {
+export function bundledExtensions(): readonly Extension[] {
 	const bundled = (globalThis as Record<string, unknown>)[BUNDLED_KEY];
 	if (!Array.isArray(bundled)) return [];
-	const extensions: OwnExtension[] = [];
+	const extensions: Extension[] = [];
 	for (const [index, value] of bundled.entries()) {
 		const extension = extensionOf(value);
 		if (extension === undefined) {
@@ -880,7 +881,7 @@ export function bundledExtensions(): readonly OwnExtension[] {
 }
 
 /** Hand extensions to `bundledExtensions()`; the generated entry does this, and so does a test. */
-export function setBundledExtensions(extensions: readonly OwnExtension[], specifiers: readonly string[] = []): void {
+export function setBundledExtensions(extensions: readonly Extension[], specifiers: readonly string[] = []): void {
 	(globalThis as Record<string, unknown>)[BUNDLED_KEY] = extensions;
 	(globalThis as Record<string, unknown>)[SPECS_KEY] = [...specifiers];
 }

@@ -3,7 +3,7 @@
 //   node test/extensions-test.mjs
 //  - PackageExtensions: 처음 실린 확장은 켜진 채 설치되고, 토글은 저장되어 재시작 뒤에도 남는다.
 //  - 래퍼: 설치 전에 도구의 execute 와 섹션의 render 를 감싸, 호출마다
-//    저장소에서 읽은 설정을 api.config · input.config 로 싣고, api.agent(context) 와 input.agent 가 OwnAgent 를 돌려준다.
+//    저장소에서 읽은 설정을 api.config · input.config 로 싣고, api.agent(context) 와 input.agent 가 AgentSnapshot 를 돌려준다.
 //    저장한 설정은 재설치 없이 다음 호출에 오고, 저장소가 답하지 못하면 그 호출만 실패한다
 //    (확장은 설정 사본을 들고 있지 않다).
 //  - agentUrl: 요청이 보여 준 공개 주소가 api.agent(context).url · input.agent.url 로 도구·섹션에
@@ -425,7 +425,7 @@ function agentWith(bundled, registry, store = new MemoryExtensionStore()) {
 // ── 래퍼: 도구·섹션은 호출마다 설정과 주소를 받는다 ──────────────────────
 // `registry.install()` 전에 확장의 `tools`/`sections` 를 한 겹 감싸, 호출마다
 // 저장소에서 읽은 설정을 `api.config` · `input.config` 로 싣고, `api.agent(context)` 와
-// `input.agent` 에 `url` 을 얹은 `OwnAgent` 를 돌려준다. 설정은 설치할 때가 아니라
+// `input.agent` 에 `url` 을 얹은 `AgentSnapshot` 를 돌려준다. 설정은 설치할 때가 아니라
 // 부를 때 저장소에서 읽으므로, 저장한 설정이 재설치나 훅 없이 다음 호출에 그대로
 // 온다.
 {
@@ -473,7 +473,7 @@ function agentWith(bundled, registry, store = new MemoryExtensionStore()) {
 		JSON.stringify(seen.at(-1))
 	);
 	check(
-		"섹션의 input.agent 는 원래 에이전트에 url 을 얹은 OwnAgent 다",
+		"섹션의 input.agent 는 원래 에이전트에 url 을 얹은 AgentSnapshot 다",
 		seen.at(-1).agent.thinkingLevel === "medium" && seen.at(-1).agent.url === undefined,
 		JSON.stringify(seen.at(-1).agent)
 	);
