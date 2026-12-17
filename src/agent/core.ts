@@ -25,6 +25,7 @@ import {
 	type AgUiEvent
 } from "./agui.ts";
 import {
+	isLocalOrigin,
 	PackageExtensions,
 	extensionResponse,
 	type BuiltinExtension,
@@ -251,6 +252,11 @@ export class Agent {
 	private readonly options: AgentOptions;
 	/** The bundled extensions and their switches; `undefined` when this build has none. */
 	private readonly packageExtensions: PackageExtensions | undefined;
+	/**
+	 * The origin the agent last answered a request on; `undefined` until one
+	 * arrives. The agent owns it and the extensions read it (`observeUrl`).
+	 */
+	private agentUrl: string | undefined;
 	/** The turns running in this process, and the streams following them. */
 	private readonly live = new LiveThreads();
 	/** Which run of a thread writes its events now: one turn at a time. */
@@ -259,7 +265,9 @@ export class Agent {
 	constructor(options: AgentOptions) {
 		this.options = options;
 		this.packageExtensions =
-			options.extensions === undefined ? undefined : new PackageExtensions(options.extensions);
+			options.extensions === undefined
+				? undefined
+				: new PackageExtensions({ ...options.extensions, agentUrl: () => this.agentUrl });
 	}
 
 	/**
@@ -356,9 +364,18 @@ export class Agent {
 	 * gate before the request's work runs, so the address is the owner's; a
 	 * repeat of the address already recorded costs nothing, and nothing else in
 	 * the agent has to be told.
+	 *
+	 * The address is the agent's own: the extensions are built with a reader of
+	 * it (`PackageExtensions`' `agentUrl`), so a tool or a section always reads
+	 * the one this agent recorded last, whichever extension it belongs to. A
+	 * caller on the box itself (`localhost`, `127.0.0.1`, `[::1]`) does not take
+	 * the place of a public address a real caller showed, though it does fill in
+	 * when nothing else has; an empty address is no address and is ignored.
 	 */
-	async observeUrl(url: string): Promise<void> {
-		await this.packageExtensions?.setAgentUrl(url);
+	observeUrl(url: string): void {
+		if (url === "") return;
+		if (isLocalOrigin(url) && this.agentUrl !== undefined && !isLocalOrigin(this.agentUrl)) return;
+		this.agentUrl = url;
 	}
 
 	/** `GET /models`: the models this deployment offers, and its default. */

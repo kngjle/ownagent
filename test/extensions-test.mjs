@@ -189,6 +189,37 @@ async function renderSection(registry, name) {
 	return section.render({ agent: baseAgent }, {});
 }
 
+/**
+ * A core `Agent` over stubs, carrying the bundled extensions it was given: the
+ * address now lives on the agent (`observeUrl`), and the extensions read it.
+ * Nothing here runs a turn, so the conversations and threads are stubs.
+ */
+function agentWith(bundled, registry, store = new MemoryExtensionStore()) {
+	return new Agent({
+		conversations: {
+			create: async () => {
+				throw new Error("no conversation is needed here");
+			},
+			get: () => undefined,
+			list: async () => []
+		},
+		threads: {
+			conversation: async () => undefined,
+			link: async () => undefined,
+			list: async () => [],
+			state: async () => ({}),
+			saveState: async () => undefined,
+			titles: async () => new Map(),
+			saveTitle: async () => undefined
+		},
+		models: [],
+		resolveModel: () => undefined,
+		defaultModel: { provider: "fake", id: "fake-model" },
+		systemPrompt: "",
+		extensions: { bundled, store, registry }
+	});
+}
+
 // ── 스위치와 설치 ────────────────────────────────────────────────────────
 {
 	const store = new MemoryExtensionStore();
@@ -618,21 +649,30 @@ async function renderSection(registry, name) {
 // An extension cannot know at build time where its agent answers (a webhook URL
 // it registers, a link it writes), so the routes hand the agent each request's
 // origin and the wrapped tools and sections read it as `api.agent(context).url`
-// and `input.agent.url` — the address itself is only stored, so naming it costs
-// no store read and cannot be half-recorded by one.
+// and `input.agent.url`. The address is the agent's own: it is recorded on
+// `Agent.observeUrl()`, and `PackageExtensions` is built with a reader of it, so
+// a call reads the address in force then — naming it costs no store read and
+// cannot be half-recorded by one.
 {
 	setBundledExtensions([], []);
 	const store = new MemoryExtensionStore();
 	await store.put({ name: "hello", enabled: 1, config: JSON.stringify({ channel: "#ops" }), updated_at: 1 });
 	const seen = [];
 	const registry = createRegistry();
-	const extensions = new PackageExtensions({ bundled: [watchedExtension("hello", seen)], store, registry });
+	// The reader the agent hands over: the wrapper only reads it, at call time.
+	let url;
+	const extensions = new PackageExtensions({
+		bundled: [watchedExtension("hello", seen)],
+		store,
+		registry,
+		agentUrl: () => url
+	});
 	await extensions.restore();
 
 	await runTool(registry, "hello_tool");
 	check("시작할 때는 아직 주소가 없다", seen.at(-1)?.agent.url === undefined, JSON.stringify(seen.at(-1)));
 
-	await extensions.setAgentUrl("https://assist.example.com");
+	url = "https://assist.example.com";
 	await runTool(registry, "hello_tool");
 	check(
 		"주소를 안 첫 호출이 api.agent(context).url 로 받는다",
@@ -651,31 +691,45 @@ async function renderSection(registry, name) {
 		JSON.stringify(seen.at(-1))
 	);
 
-	await extensions.setAgentUrl("http://localhost:8787");
-	await runTool(registry, "hello_tool");
-	check("로컬 헬스체크는 공개 주소를 덮지 않는다", seen.at(-1).agent.url === "https://assist.example.com", JSON.stringify(seen.at(-1)));
-
-	await extensions.setAgentUrl("https://other.example.com");
+	url = "https://other.example.com";
 	await runTool(registry, "hello_tool");
 	check("주소가 바뀌면 다음 호출이 새 주소를 받는다", seen.at(-1).agent.url === "https://other.example.com", JSON.stringify(seen.at(-1)));
+
+	// The guard is the agent's now (`Agent.observeUrl`), so these go to a real
+	// `Agent` and the tool reads what it recorded.
+	const guardSeen = [];
+	const guardRegistry = createRegistry();
+	const guardAgent = agentWith([watchedExtension("guarded", guardSeen)], guardRegistry);
+	await guardAgent.restoreExtensions();
+	guardAgent.observeUrl("https://assist.example.com");
+	await runTool(guardRegistry, "guarded_tool");
+	check(
+		"에이전트가 기록한 주소를 도구가 받는다",
+		guardSeen.at(-1)?.agent.url === "https://assist.example.com",
+		JSON.stringify(guardSeen.at(-1))
+	);
+
+	guardAgent.observeUrl("http://localhost:8787");
+	await runTool(guardRegistry, "guarded_tool");
+	check("로컬 헬스체크는 공개 주소를 덮지 않는다", guardSeen.at(-1)?.agent.url === "https://assist.example.com", JSON.stringify(guardSeen.at(-1)));
+
+	guardAgent.observeUrl("");
+	await runTool(guardRegistry, "guarded_tool");
+	check("빈 주소는 기록하지 않는다", guardSeen.at(-1)?.agent.url === "https://assist.example.com", JSON.stringify(guardSeen.at(-1)));
 
 	// A box called only on its own address still records that one; the first
 	// public caller replaces it, and a local caller never takes it back.
 	const localSeen = [];
 	const localRegistry = createRegistry();
-	const localOnly = new PackageExtensions({
-		bundled: [watchedExtension("local", localSeen)],
-		store: new MemoryExtensionStore(),
-		registry: localRegistry
-	});
-	await localOnly.restore();
-	await localOnly.setAgentUrl("http://127.0.0.1:8787");
+	const localOnly = agentWith([watchedExtension("local", localSeen)], localRegistry);
+	await localOnly.restoreExtensions();
+	localOnly.observeUrl("http://127.0.0.1:8787");
 	await runTool(localRegistry, "local_tool");
 	check("공개 주소가 없을 때는 로컬 주소도 기록한다", localSeen.at(-1)?.agent.url === "http://127.0.0.1:8787", JSON.stringify(localSeen.at(-1)));
-	await localOnly.setAgentUrl("https://assist.example.com");
+	localOnly.observeUrl("https://assist.example.com");
 	await runTool(localRegistry, "local_tool");
 	check("공개 주소가 오면 로컬 주소를 바꾼다", localSeen.at(-1)?.agent.url === "https://assist.example.com", JSON.stringify(localSeen.at(-1)));
-	await localOnly.setAgentUrl("http://[::1]:8787");
+	localOnly.observeUrl("http://[::1]:8787");
 	await runTool(localRegistry, "local_tool");
 	check("그 뒤에는 로컬 주소가 다시 덮지 못한다", localSeen.at(-1)?.agent.url === "https://assist.example.com", JSON.stringify(localSeen.at(-1)));
 
@@ -689,9 +743,10 @@ async function renderSection(registry, name) {
 		JSON.stringify(["localhost", "192.168.0.10", "assist.example.com"].map((host) => isLocalOrigin(host)))
 	);
 
-	// The address is recorded without reading the switches, so a store that is down
-	// neither hides it nor leaves it half-written. The call that cannot read its
-	// settings fails on its own; the next one has both the settings and the address.
+	// The address is the agent's own field, recorded without reading a switch, so a
+	// store that is down neither hides it nor leaves it half-written. The call that
+	// cannot read its settings fails on its own; the next one has both the settings
+	// and the address.
 	{
 		const memory = new MemoryExtensionStore();
 		await memory.put({ name: "flaky", enabled: 1, config: JSON.stringify({ channel: "#ops" }), updated_at: 1 });
@@ -707,12 +762,12 @@ async function renderSection(registry, name) {
 		};
 		const flakySeen = [];
 		const flakyRegistry = createRegistry();
-		const withFlaky = new PackageExtensions({ bundled: [watchedExtension("flaky", flakySeen)], store: flaky, registry: flakyRegistry });
-		await withFlaky.restore();
+		const withFlaky = agentWith([watchedExtension("flaky", flakySeen)], flakyRegistry, flaky);
+		await withFlaky.restoreExtensions();
 		down = true;
 		let named = "";
 		try {
-			await withFlaky.setAgentUrl("https://assist.example.com");
+			withFlaky.observeUrl("https://assist.example.com");
 		} catch (error) {
 			named = error instanceof Error ? error.message : String(error);
 		}
@@ -737,33 +792,7 @@ async function renderSection(registry, name) {
 	// `localhost:8787`) tells the agent the address callers really use.
 	const chainSeen = [];
 	const chainRegistry = createRegistry();
-	const chainAgent = new Agent({
-		conversations: {
-			create: async () => {
-				throw new Error("no conversation is needed here");
-			},
-			get: () => undefined,
-			list: async () => []
-		},
-		threads: {
-			conversation: async () => undefined,
-			link: async () => undefined,
-			list: async () => [],
-			state: async () => ({}),
-			saveState: async () => undefined,
-			titles: async () => new Map(),
-			saveTitle: async () => undefined
-		},
-		models: [],
-		resolveModel: () => undefined,
-		defaultModel: { provider: "fake", id: "fake-model" },
-		systemPrompt: "",
-		extensions: {
-			bundled: [watchedExtension("chain", chainSeen)],
-			store: new MemoryExtensionStore(),
-			registry: chainRegistry
-		}
-	});
+	const chainAgent = agentWith([watchedExtension("chain", chainSeen)], chainRegistry);
 	await chainAgent.restoreExtensions();
 	// Only what this route needs: the origin recording is what is under test, and
 	// `/threads` records it once the call is past the token gate.
@@ -816,11 +845,12 @@ async function renderSection(registry, name) {
 	const withRoute = new PackageExtensions({
 		bundled: [watchedExtension("routed", hookSeen)],
 		store: new MemoryExtensionStore(),
-		registry: hookRegistry
+		registry: hookRegistry,
+		// What a request already told the agent: the route itself reads nothing.
+		agentUrl: () => "https://real.example.com"
 	});
 	await withRoute.restore();
 	await withRoute.setConfig("routed", { channel: "#ops" });
-	await withRoute.setAgentUrl("https://real.example.com");
 	const routeAnswer = await (
 		await extensionResponse(
 			withRoute,

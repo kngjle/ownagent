@@ -26,8 +26,10 @@
  * read them on the object each hook is handed — `api.config` in a tool,
  * `input.config` in a section, `ctx.config` in `fetch` — and bring its own HTTP
  * routes (`fetch`, answered under `/ext/<name>`); the agent its tools and
- * sections see also carries the origin it answers on (`url`), and a plain
- * pi-durable `Extension` brings none of these and works as it always did.
+ * sections see also carries the origin it answers on (`url`), which the agent
+ * itself records and this module only reads (`PackageExtensions` is handed a
+ * reader of it). A plain pi-durable `Extension` brings none of these and works
+ * as it always did.
  */
 import type { Context } from "@earendil-works/chord/context";
 import type {
@@ -85,6 +87,10 @@ export interface OwnAgent extends Agent<ToolRegistration<any>> {
 	 * Absent until such a request has arrived — a start-up install knows no
 	 * address yet — and the box's own `localhost` never takes the place of a
 	 * public address a real caller showed.
+	 *
+	 * The agent owns it: `Agent.observeUrl()` records it, and the wrapper reads it
+	 * when a tool or a section is called, so `url` is the address in force at
+	 * that moment.
 	 *
 	 * It is what an extension cannot know at build time but needs to say: the
 	 * webhook URL it registers with Slack, the link it puts in a message.
@@ -380,6 +386,9 @@ const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"
  * reached from outside it. Only the loopback and unspecified addresses count: a
  * LAN address (`http://192.168.0.10:8787`) is an address someone really called
  * the agent on, even when it is not the public one.
+ *
+ * `Agent.observeUrl()` asks this before it lets an address replace the one it
+ * already recorded.
  */
 export function isLocalOrigin(origin: string): boolean {
 	let host: string;
@@ -486,8 +495,12 @@ export class PackageExtensions {
 	private readonly entries: readonly SwitchableExtension[];
 	private readonly store: ExtensionStore;
 	private readonly registry: Registry;
-	/** The origin the agent last answered a request on; `undefined` until one arrives. */
-	private agentUrl: string | undefined;
+	/**
+	 * The origin the agent last answered a request on, read at each call: the
+	 * agent owns the address (`Agent.observeUrl`) and this is how it reaches a
+	 * tool or a section. `() => undefined` for a build nothing tells.
+	 */
+	private readonly agentUrl: () => string | undefined;
 
 	constructor(input: {
 		readonly bundled: readonly OwnExtension[];
@@ -495,6 +508,13 @@ export class PackageExtensions {
 		readonly builtins?: readonly BuiltinExtension[];
 		readonly store: ExtensionStore;
 		readonly registry: Registry;
+		/**
+		 * Where the agent is, read when a tool or a section is called rather than
+		 * when it is installed: the agent records the origin of each request it
+		 * answers, so the reader is the agent's own field. Left out, there is no
+		 * address (`url` stays absent).
+		 */
+		readonly agentUrl?: () => string | undefined;
 	}) {
 		const specifiers = bundledExtensionSpecs();
 		const entries: SwitchableExtension[] = input.bundled.map((extension, index) => ({
@@ -510,6 +530,7 @@ export class PackageExtensions {
 		this.entries = entries;
 		this.store = input.store;
 		this.registry = input.registry;
+		this.agentUrl = input.agentUrl ?? (() => undefined);
 	}
 
 	/** The bundled extension with this name, when the build carries one. */
@@ -558,7 +579,7 @@ export class PackageExtensions {
 		};
 	}
 
-	/** A tool that reads the settings when it is called, not when it was installed. */
+	/** A tool that reads the settings and the address when it is called, not when it was installed. */
 	private wrapTool(extension: OwnExtension, tool: OwnTool): OwnTool {
 		const execute = tool.execute;
 		return {
@@ -567,56 +588,38 @@ export class PackageExtensions {
 				const wrappedApi: OwnToolApi = {
 					...api,
 					config: await this.extensionConfig(extension),
-					agent: async (ctx) => ({
-						...(await api.agent(ctx)),
-						...(this.agentUrl === undefined ? {} : { url: this.agentUrl })
-					})
+					agent: async (ctx) => {
+						// Read at call time: the address a request showed a moment ago is
+						// the one this call runs with.
+						const url = this.agentUrl();
+						return {
+							...(await api.agent(ctx)),
+							...(url === undefined ? {} : { url })
+						};
+					}
 				};
 				return execute(args, wrappedApi, context);
 			}
 		};
 	}
 
-	/** A section that reads the settings when it is rendered, on the same terms. */
+	/** A section that reads the settings and the address when it is rendered, on the same terms. */
 	private wrapSection(extension: OwnExtension, section: OwnPromptSection): OwnPromptSection {
 		const render = section.render;
 		return {
 			...section,
-			render: async (input, context) =>
-				render(
+			render: async (input, context) => {
+				const url = this.agentUrl();
+				return render(
 					{
 						...input,
-						agent: { ...input.agent, ...(this.agentUrl === undefined ? {} : { url: this.agentUrl }) },
+						agent: { ...input.agent, ...(url === undefined ? {} : { url }) },
 						config: await this.extensionConfig(extension)
 					},
 					context
-				)
+				);
+			}
 		};
-	}
-
-	/**
-	 * Record the origin a request reached this agent on.
-	 *
-	 * An extension cannot know at build time where its agent will answer, but a
-	 * webhook URL it registers or a link it writes needs it, so this is where the
-	 * address becomes known: `routes.ts` calls it with the origin of a request
-	 * that got past the token gate, before the request's work runs, and every
-	 * tool or section called afterwards reads it as `api.agent(context).url` or
-	 * `input.agent.url`.
-	 *
-	 * Nothing else happens here: there is no hook to re-call and no switch list
-	 * to read, so an address that changes costs one assignment whether the
-	 * extension is on, off, or never loaded — and a failure of the store cannot
-	 * leave this half-recorded.
-	 *
-	 * A caller on the box itself (`localhost`, `127.0.0.1`, `[::1]`) does not
-	 * take the place of a public address a real caller showed, though it does
-	 * fill in when nothing else has.
-	 */
-	async setAgentUrl(url: string): Promise<void> {
-		if (url === "") return;
-		if (isLocalOrigin(url) && this.agentUrl !== undefined && !isLocalOrigin(this.agentUrl)) return;
-		this.agentUrl = url;
 	}
 
 	/** Whether one extension's tools are installed right now (a new one starts on, a built-in off). */
