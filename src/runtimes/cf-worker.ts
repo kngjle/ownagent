@@ -84,6 +84,7 @@ interface AgentRpc {
 	setProvider(id: string, change: ProviderChange): Promise<SettingsView>;
 	setDefaultModel(model: string): Promise<SettingsView>;
 	listThreads(): Promise<ThreadInfo[]>;
+	observeUrl(url: string): Promise<void>;
 	extensionsState(): Promise<ExtensionsState>;
 	toggleExtension(name: string, enabled: boolean): Promise<ExtensionsState>;
 	setExtensionConfig(name: string, config: Record<string, string>): Promise<ExtensionsState>;
@@ -150,6 +151,7 @@ function workerApi(env: Env): AgentApi {
 		setProvider: (id, change) => agentFor(env).setProvider(id, change),
 		setDefaultModel: (model) => agentFor(env).setDefaultModel(model),
 		listThreads: () => agentFor(env).listThreads(),
+		observeUrl: (url) => agentFor(env).observeUrl(url),
 		extensionsState: () => agentFor(env).extensionsState(),
 		toggleExtension: (name, enabled) => agentFor(env).toggleExtension(name, enabled),
 		setExtensionConfig: (name, config) => agentFor(env).setExtensionConfig(name, config),
@@ -398,6 +400,11 @@ export class Agent extends DurableObject<Env> {
 		return this.agent.listThreads();
 	}
 
+	/** Where a request was answered, for the extensions that need to know it. */
+	async observeUrl(url: string): Promise<void> {
+		return this.agent.observeUrl(url);
+	}
+
 	/** `GET /threads/:id`: one conversation's transcript and state. */
 	async threadHistory(id: string, limit?: number): Promise<ThreadHistory | undefined> {
 		return this.agent.threadHistory(id, limit);
@@ -468,6 +475,11 @@ export class Agent extends DurableObject<Env> {
 		}
 		const extension = extensionPath(url.pathname);
 		if (extension !== undefined) {
+			// This one arrives as it was sent, so its origin is the caller's — a
+			// webhook sender, whoever the extension lets in — and not the owner's.
+			// The address the extensions are handed is recorded in the worker
+			// (`handle()`, past the token gate), so nothing here records one: an
+			// open route that could would let anyone choose it.
 			return this.agent.extensionRequest(extension.name, request, extension.subpath, {
 				waitUntil: (promise) => this.background(promise)
 			});

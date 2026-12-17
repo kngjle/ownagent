@@ -22,17 +22,30 @@
  * `GET /extensions` answers both kinds — the bundled packages here and the
  * remote MCP servers in `mcp.ts` — as one list, which is what the UI draws.
  *
- * An `ownagent` extension may also ask for settings (`config`), be told them
- * through `onConfig` when they change, and bring its own HTTP routes (`fetch`,
- * answered under `/ext/<name>`); a plain pi-durable `Extension` brings none of
- * these and works as it always did.
+ * An `ownagent` extension may also ask its owner for settings (`config`),
+ * read them on the object each hook is handed — `api.config` in a tool,
+ * `input.config` in a section, `ctx.config` in `fetch` — and bring its own HTTP
+ * routes (`fetch`, answered under `/ext/<name>`); the agent its tools and
+ * sections see also carries the origin it answers on (`url`), which the agent
+ * itself records and this module only reads (`PackageExtensions` is handed a
+ * reader of it). A plain pi-durable `Extension` brings none of these and works
+ * as it always did.
  */
-import type { Extension, Registry } from "@earendil-works/pi-durable";
+import type { Context } from "@earendil-works/chord/context";
+import type {
+	Agent,
+	Extension as PiExtension,
+	PromptInput as PiPromptInput,
+	PromptSection as PiPromptSection,
+	Registry,
+	ToolExecutionApi,
+	ToolRegistration
+} from "@earendil-works/pi-durable";
 import type { McpServerState, McpState } from "./mcp.ts";
 
 /**
  * One setting a package extension asks its owner for, shown as an input in the
- * Extensions drawer. The extension reads the saved value as `ctx.config[key]`.
+ * Extensions drawer. The extension reads the saved value as `config[key]`.
  */
 export interface ExtensionConfigField {
 	/** The key the value is stored and read under. */
@@ -49,6 +62,108 @@ export interface ExtensionConfigField {
 	readonly placeholder?: string;
 }
 
+/**
+ * A conversation's agent as an `ownagent` extension sees it: pi-durable's
+ * `Agent`, and where the agent is.
+ *
+ * The tool parameter is left open (`ToolRegistration<any>`) so a plain
+ * pi-durable extension typed for its own tool parameters (pi-durable's
+ * `Extension<ToolRegistration<Schema<…>>>`, as the built-ins are) still fits
+ * `Extension`: its section gets a `PromptInput` whose extra `config` a
+ * pi-durable `PromptInput` does not have, so the parameter has to fit the other
+ * way too.
+ */
+export interface AgentSnapshot extends Agent<ToolRegistration<any>> {
+	/**
+	 * The origin the agent answered a request on — `https://assist.example.com`,
+	 * no trailing slash — as the last request past the token gate showed it: the
+	 * request's own origin, or the `X-Forwarded-Proto`/`X-Forwarded-Host` a
+	 * reverse proxy put in front of it (`requestOrigin()` in `routes.ts`).
+	 *
+	 * Only such a request names it: an unauthenticated one and an extension's own
+	 * `/ext/<name>` route — open to a webhook sender that cannot carry the token —
+	 * answer as they always did and leave the address alone, so the address is the
+	 * owner's and not a stranger's.
+	 *
+	 * Absent until such a request has arrived — a start-up install knows no
+	 * address yet — and the box's own `localhost` never takes the place of a
+	 * public address a real caller showed.
+	 *
+	 * The agent owns it: `Agent.observeUrl()` records it, and the wrapper reads it
+	 * when a tool or a section is called, so `url` is the address in force at
+	 * that moment.
+	 *
+	 * It is what an extension cannot know at build time but needs to say: the
+	 * webhook URL it registers with Slack, the link it puts in a message.
+	 */
+	readonly url?: string;
+}
+
+/** `ToolRegistration["execute"]`'s parameters, named here so the `api` one can be narrowed. */
+type ToolExecute = ToolRegistration["execute"];
+/** pi-durable `PromptSection`'s `render` parameters, named here so the `input` one can be narrowed. */
+type SectionRender = PiPromptSection["render"];
+
+/**
+ * The `api` a tool's `execute()` is handed: pi-durable's `ToolExecutionApi`,
+ * whose `config` is the extension's saved settings and whose `agent(context)`
+ * answers with an `AgentSnapshot` — the agent, and where it is.
+ */
+export interface ToolApi extends ToolExecutionApi {
+	/**
+	 * The extension's saved settings, secrets included, read from the store at
+	 * the moment of the call (`{}` when the extension declares none).
+	 */
+	readonly config: Readonly<Record<string, string>>;
+	agent(context: Context): Promise<AgentSnapshot>;
+}
+
+/**
+ * A tool an `ownagent` extension brings: pi-durable's `ToolRegistration`, whose
+ * `execute()` receives a `ToolApi` — the agent api with this extension's
+ * saved settings as `api.config`.
+ *
+ * The settings are read from the extension store at the moment of the call, so
+ * a tool sees a setting the owner saved a moment ago without the extension
+ * being reinstalled, and never a stale copy. A plain pi-durable tool —
+ * `defineTool()`'s, or a package's — is a `Tool` already (it simply does
+ * not read `api.config`) and nothing about it changes.
+ */
+export type Tool = Omit<ToolRegistration, "execute"> & {
+	execute(
+		args: Parameters<ToolExecute>[0],
+		api: ToolApi,
+		context: Parameters<ToolExecute>[2]
+	): ReturnType<ToolExecute>;
+};
+
+/**
+ * The `input` a section's `render()` is handed: pi-durable's `PromptInput`,
+ * whose `agent` is an `AgentSnapshot` — the agent, and where it is — and whose
+ * `config` is the extension's saved settings.
+ */
+export type PromptInput = Omit<PiPromptInput, "agent"> & {
+	readonly agent: AgentSnapshot;
+	/**
+	 * The extension's saved settings, secrets included, read from the store at
+	 * the moment of the render (`{}` when the extension declares none).
+	 */
+	readonly config: Readonly<Record<string, string>>;
+};
+
+/**
+ * A prompt section an `ownagent` extension brings: pi-durable's `PromptSection`,
+ * whose `render()` receives a `PromptInput` — the agent, and where it is,
+ * with the extension's saved settings as `input.config` — read at the moment of
+ * the render, on the same terms as a `Tool`'s.
+ */
+export type PromptSection = Omit<PiPromptSection, "render"> & {
+	render(
+		input: PromptInput,
+		context: Parameters<SectionRender>[1]
+	): ReturnType<SectionRender>;
+};
+
 /** How `ctx.run()` ended: the thread's answer, or why there was none. */
 export interface ExtensionRunResult {
 	readonly threadId: string;
@@ -63,8 +178,6 @@ export interface ExtensionRunResult {
 
 /** What an extension's `fetch` gets for one request under `/ext/<name>`. */
 export interface ExtensionHttpContext {
-	/** This extension's saved settings, secrets included. */
-	readonly config: Readonly<Record<string, string>>;
 	/** The path after `/ext/<name>`: `""`, `"/webhook"`, `"/a/b"`. */
 	readonly subpath: string;
 	/** Put a message on a thread and wait for the answer. */
@@ -74,50 +187,42 @@ export interface ExtensionHttpContext {
 	 * or the Node server's log-the-error-and-keep-going.
 	 */
 	waitUntil(promise: Promise<unknown>): void;
+	/**
+	 * The extension's saved settings, secrets included, read from the store at
+	 * the moment of the request (`{}` when the extension declares none).
+	 */
+	readonly config: Readonly<Record<string, string>>;
 }
 
 /**
  * A bundled extension as `ownagent` carries it: pi-durable's `Extension`, and —
- * all optional — the settings its owner fills in, a hook that hands them over,
- * and the HTTP routes under `/ext/<name>`. A plain `Extension` (such as
- * `pi-durable-sprites`) is one of these already, with none of them.
+ * all optional — the settings its owner fills in, which its tools, sections
+ * and `fetch` receive on every call, and the HTTP routes under `/ext/<name>`. A
+ * plain pi-durable `Extension` (such as `pi-durable-sprites`) is one of these
+ * already, with none of them.
  */
-export interface OwnExtension extends Extension {
+export interface Extension extends PiExtension {
 	/** The settings the Extensions drawer asks for. */
 	readonly config?: readonly ExtensionConfigField[];
 	/**
-	 * Be told this extension's saved settings. `ctx.config` reaches a `fetch`
-	 * handler only, so this is how its tools learn them: the agent calls it when
-	 * the extension's tools are installed (a start-up restore, or its switch
-	 * turned on) and again after the owner saves settings while it is on. The
-	 * argument is what `fetch` would get as `ctx.config` — the declared settings,
-	 * secrets included — and a start with nothing saved yet passes them empty.
-	 *
-	 * It is synchronous: keep what it hands you in memory (`saved = config`) and
-	 * leave anything slower — a client, a network call — to the tool's
-	 * `execute()`, where the turn is already waiting. The agent calls it right
-	 * before `registry.install()` puts the tools on the model's list, so nothing
-	 * runs between the settings and the tools that read them, and a save while
-	 * the extension is on hands them over in place.
-	 *
-	 * It returns nothing, and the return type says so as `undefined` rather than
-	 * `void`: `void` accepts any return value, so `async () => {}` would pass and
-	 * hand the agent a promise it can neither wait for (the install follows in the
-	 * same turn) nor see fail. Write a block body (`onConfig: (config) => { saved =
-	 * config; }`); a hook that returns a promise is a type error, and one that
-	 * arrives anyway — an extension written in JavaScript — is logged and its
-	 * promise swallowed, so it cannot fail as an unhandled rejection.
-	 *
-	 * A hook that throws is logged and does not stop the other extensions from
-	 * loading or the owner from saving. An extension that reads its settings from
-	 * `fetch` alone needs none of this.
+	 * This extension's tools, whose `execute()` receives an `api` whose
+	 * `agent(context)` answers an `AgentSnapshot` (with `url`) and whose `config` is
+	 * the saved settings. The agent wraps them as they are installed, so the
+	 * settings are read from the store on every call — a tool never holds a
+	 * stale setting.
 	 */
-	onConfig?: (config: Readonly<Record<string, string>>) => undefined;
+	readonly tools?: readonly Tool[];
+	/**
+	 * This extension's prompt sections, whose `render()` receives an
+	 * `PromptInput` (with `agent.url` and `config`), read fresh on every render.
+	 */
+	readonly sections?: readonly PromptSection[];
 	/**
 	 * Answer a request under `/ext/<name>`. The request arrives as it was sent
 	 * (URL, headers and body untouched), because a webhook's signature is over
 	 * exactly those bytes. Not behind `AUTH_TOKEN`: the handler verifies its own
-	 * caller.
+	 * caller. The saved settings come as `context.config`, read fresh on every
+	 * request.
 	 */
 	fetch?: (request: Request, context: ExtensionHttpContext) => Promise<Response> | Response;
 }
@@ -158,14 +263,14 @@ export interface PackageExtensionInfo {
  * differs (off, not on).
  */
 export interface BuiltinExtension {
-	readonly extension: OwnExtension;
+	readonly extension: Extension;
 	/** One line about the tools it brings, shown beside its name in the drawer. */
 	readonly description?: string;
 }
 
 /** One extension this build can switch: a `--ext` one, or a built-in. */
 interface SwitchableExtension {
-	readonly extension: OwnExtension;
+	readonly extension: Extension;
 	/** `--ext` extensions only: the specifier the build recorded. */
 	readonly specifier: string;
 	readonly builtin: boolean;
@@ -260,10 +365,10 @@ export function extensionConfigText(config: Readonly<Record<string, string>> | u
 /**
  * A row's saved settings as the extension's own code reads them: the fields it
  * declares, an unsaved one empty, and no key it does not declare. This is the
- * value `fetch` gets as `ctx.config` and `onConfig` is handed.
+ * value a tool, a section and `fetch` read as `config`.
  */
 function declaredConfig(
-	extension: OwnExtension,
+	extension: Extension,
 	stored: Readonly<Record<string, string>>
 ): Record<string, string> {
 	const config: Record<string, string> = {};
@@ -272,18 +377,28 @@ function declaredConfig(
 }
 
 /**
- * Whether a value is a promise or another thenable — what a synchronous
- * `onConfig` hook must not return (`notifyConfig()` says so and lets it go).
- *
- * Reading `then` runs the extension's own code when it is a getter, so this can
- * throw; `notifyConfig()` calls it inside the guard around the hook.
+ * The hosts a caller on the box itself uses. They are how a health check or a
+ * `curl` reaches the agent, never the address callers elsewhere use.
  */
-function isThenable(value: unknown): boolean {
-	return (
-		value !== null &&
-		(typeof value === "object" || typeof value === "function") &&
-		typeof (value as { then?: unknown }).then === "function"
-	);
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]", "0.0.0.0"]);
+
+/**
+ * Whether `origin` names the machine the agent runs on rather than an address
+ * reached from outside it. Only the loopback and unspecified addresses count: a
+ * LAN address (`http://192.168.0.10:8787`) is an address someone really called
+ * the agent on, even when it is not the public one.
+ *
+ * `Agent.observeUrl()` asks this before it lets an address replace the one it
+ * already recorded.
+ */
+export function isLocalOrigin(origin: string): boolean {
+	let host: string;
+	try {
+		host = new URL(origin).hostname.toLowerCase();
+	} catch {
+		return false;
+	}
+	return LOCAL_HOSTS.has(host) || host.endsWith(".localhost");
 }
 
 /**
@@ -381,13 +496,26 @@ export class PackageExtensions {
 	private readonly entries: readonly SwitchableExtension[];
 	private readonly store: ExtensionStore;
 	private readonly registry: Registry;
+	/**
+	 * The origin the agent last answered a request on, read at each call: the
+	 * agent owns the address (`Agent.observeUrl`) and this is how it reaches a
+	 * tool or a section. `() => undefined` for a build nothing tells.
+	 */
+	private readonly agentUrl: () => string | undefined;
 
 	constructor(input: {
-		readonly bundled: readonly OwnExtension[];
+		readonly bundled: readonly Extension[];
 		/** The runtime's own extensions (pi-durable built-ins); a name `--ext` already carries is skipped. */
 		readonly builtins?: readonly BuiltinExtension[];
 		readonly store: ExtensionStore;
 		readonly registry: Registry;
+		/**
+		 * Where the agent is, read when a tool or a section is called rather than
+		 * when it is installed: the agent records the origin of each request it
+		 * answers, so the reader is the agent's own field. Left out, there is no
+		 * address (`url` stays absent).
+		 */
+		readonly agentUrl?: () => string | undefined;
 	}) {
 		const specifiers = bundledExtensionSpecs();
 		const entries: SwitchableExtension[] = input.bundled.map((extension, index) => ({
@@ -403,11 +531,96 @@ export class PackageExtensions {
 		this.entries = entries;
 		this.store = input.store;
 		this.registry = input.registry;
+		this.agentUrl = input.agentUrl ?? (() => undefined);
 	}
 
 	/** The bundled extension with this name, when the build carries one. */
-	find(name: string): OwnExtension | undefined {
+	find(name: string): Extension | undefined {
 		return this.entries.find((entry) => entry.extension.name === name)?.extension;
+	}
+
+	/**
+	 * What one call of an extension's tool, section or `fetch` is handed as its
+	 * `config`: the settings as the store holds them now (`{}` when the
+	 * extension declares none).
+	 *
+	 * The row is read on every call rather than cached (`mcp.ts` reads its servers
+	 * the same way), so a setting the owner saves a moment ago is the one the next
+	 * call runs on — no hook to re-trigger, and no copy that can drift from the
+	 * database. An extension that declares no setting has nothing to read, and its
+	 * calls cost no lookup.
+	 */
+	private async extensionConfig(extension: Extension): Promise<Readonly<Record<string, string>>> {
+		if ((extension.config ?? []).length === 0) return {};
+		const row = await this.store.get(extension.name);
+		return declaredConfig(extension, parseExtensionConfig(row?.config));
+	}
+
+	/**
+	 * The extension as the registry gets it: its tools and sections wrapped, so
+	 * each call is handed this extension's saved settings and an `AgentSnapshot` that
+	 * carries where the agent is.
+	 *
+	 * Only the extension that is installed is wrapped — `find()`, `state()` and
+	 * `extensionResponse()` keep the object the build carries — because the
+	 * wrapper is where the settings come from. It wraps every listed tool and
+	 * section and hands each the extension's `config`; a plain pi-durable one
+	 * (three-parameter `execute`, two-parameter `render`) simply ignores it.
+	 */
+	private wrap(extension: Extension): Extension {
+		const tools = extension.tools;
+		const sections = extension.sections;
+		if (tools === undefined && sections === undefined) return extension;
+		return {
+			...extension,
+			...(tools === undefined ? {} : { tools: tools.map((tool) => this.wrapTool(extension, tool)) }),
+			...(sections === undefined
+				? {}
+				: { sections: sections.map((section) => this.wrapSection(extension, section)) })
+		};
+	}
+
+	/** A tool that reads the settings and the address when it is called, not when it was installed. */
+	private wrapTool(extension: Extension, tool: Tool): Tool {
+		const execute = tool.execute;
+		return {
+			...tool,
+			execute: async (args, api, context) => {
+				const wrappedApi: ToolApi = {
+					...api,
+					config: await this.extensionConfig(extension),
+					agent: async (ctx) => {
+						// Read at call time: the address a request showed a moment ago is
+						// the one this call runs with.
+						const url = this.agentUrl();
+						return {
+							...(await api.agent(ctx)),
+							...(url === undefined ? {} : { url })
+						};
+					}
+				};
+				return execute(args, wrappedApi, context);
+			}
+		};
+	}
+
+	/** A section that reads the settings and the address when it is rendered, on the same terms. */
+	private wrapSection(extension: Extension, section: PromptSection): PromptSection {
+		const render = section.render;
+		return {
+			...section,
+			render: async (input, context) => {
+				const url = this.agentUrl();
+				return render(
+					{
+						...input,
+						agent: { ...input.agent, ...(url === undefined ? {} : { url }) },
+						config: await this.extensionConfig(extension)
+					},
+					context
+				);
+			}
+		};
 	}
 
 	/** Whether one extension's tools are installed right now (a new one starts on, a built-in off). */
@@ -424,10 +637,10 @@ export class PackageExtensions {
 	 * gets its row here; a built-in starts off and keeps a row only once someone
 	 * switches it on. One switched off stays off across restarts.
 	 *
-	 * An extension that ends up installed is handed its saved settings through
-	 * `onConfig` just before it is installed. That is also where a moved agent's
-	 * settings arrive — `/_import` writes the rows and the runtime calls this
-	 * after it.
+	 * An extension that ends up installed goes in wrapped, so its tools and
+	 * sections read the saved settings (and the address, once a request has shown
+	 * one) when they are called. That is also where a moved agent's settings
+	 * arrive — `/_import` writes the rows and the runtime calls this after it.
 	 */
 	async restore(): Promise<void> {
 		const rows = new Map((await this.store.list()).map((row) => [row.name, row]));
@@ -440,13 +653,11 @@ export class PackageExtensions {
 					continue;
 				}
 				await this.store.put({ name, enabled: 1, config: extensionConfigText(undefined), updated_at: Date.now() });
-				this.notifyConfig(entry.extension, declaredConfig(entry.extension, {}));
-				this.registry.install(entry.extension);
+				this.registry.install(this.wrap(entry.extension));
 				continue;
 			}
 			if (row.enabled === 1) {
-				this.notifyConfig(entry.extension, declaredConfig(entry.extension, parseExtensionConfig(row.config)));
-				this.registry.install(entry.extension);
+				this.registry.install(this.wrap(entry.extension));
 			} else this.registry.uninstall(entry.extension);
 		}
 	}
@@ -497,11 +708,10 @@ export class PackageExtensions {
 	 * are accepted; a key left out of `patch` keeps its saved value, so a form
 	 * that shows a secret as empty does not clear it by being saved.
 	 *
-	 * An extension that is on is told the saved settings at once (`onConfig`); one
-	 * that is off hears them when its switch goes back on, so nothing reads a
-	 * setting the owner changed while its tools were away. The hook gets what this
-	 * save wrote, with the tools left exactly where they are: it is synchronous,
-	 * so no turn runs while the values arrive.
+	 * Nothing is handed over here: a tool or section reads the settings when it is
+	 * called, so a save is the row and nothing more, and the next call of an
+	 * installed tool runs on the new value without a reinstall in between. An
+	 * extension that is off reads them when it is switched back on.
 	 */
 	async setConfig(name: string, patch: Readonly<Record<string, string>>): Promise<PackageExtensionInfo[]> {
 		const extension = this.require(name);
@@ -519,15 +729,15 @@ export class PackageExtensions {
 			else if (stored[field.key] === undefined) stored[field.key] = "";
 		}
 		await this.store.put({ name, enabled, config: extensionConfigText(stored), updated_at: Date.now() });
-		if (enabled !== 0) this.notifyConfig(extension, declaredConfig(extension, stored));
 		return this.state();
 	}
 
 	/**
 	 * Switch one extension on or off, keeping the choice for the next start.
 	 *
-	 * Switching on hands the extension its saved settings and installs its tools
-	 * in the same turn, so the tools never appear without the settings they run on.
+	 * Switching on installs the extension with its tools and sections wrapped, so
+	 * each of their calls is handed the saved settings and the address — read at
+	 * that moment, never a copy taken here.
 	 */
 	async toggle(name: string, enabled: boolean): Promise<PackageExtensionInfo[]> {
 		const extension = this.require(name);
@@ -540,58 +750,12 @@ export class PackageExtensions {
 			updated_at: Date.now()
 		});
 		if (enabled) {
-			this.notifyConfig(extension, declaredConfig(extension, stored));
-			this.registry.install(extension);
+			this.registry.install(this.wrap(extension));
 		} else this.registry.uninstall(extension);
 		return this.state();
 	}
 
-	/**
-	 * Hand one extension its saved settings through `onConfig`, the same settings
-	 * its `fetch` reads as `ctx.config`.
-	 *
-	 * It is called synchronously, right before the install on the two paths that
-	 * install tools (`restore()`, `toggle()`) and right after the row is written on
-	 * a save (`setConfig()`), so the settings and the tools that read them never
-	 * have a turn between them.
-	 *
-	 * A hook that throws is logged rather than raised: one extension's bad setting
-	 * must not keep the others from loading at start-up, or take back a save the
-	 * owner already made (the row holds the value either way, and the next install
-	 * hands it over again).
-	 *
-	 * A hook that hands back a promise is in the same boat, and is the case the
-	 * return type already rejects: an extension written in JavaScript, or cast past
-	 * that type, can still be async. It is logged, and its promise is swallowed —
-	 * the install has already happened without waiting for it, so a late rejection
-	 * has nobody to reach and would otherwise surface as an unhandled rejection.
-	 *
-	 * Reading the returned value is inside the same guard as the call, because that
-	 * read can throw too: a `then` written as a getter (`get then() { throw … }`)
-	 * fails while it is being looked up, before anything could be swallowed. It is
-	 * logged as a rejected hook, so no returned value leaves this method as an
-	 * exception.
-	 */
-	private notifyConfig(extension: OwnExtension, config: Readonly<Record<string, string>>): void {
-		const hook = extension.onConfig;
-		if (hook === undefined) return;
-		const name = JSON.stringify(extension.name);
-		try {
-			const returned = hook(config);
-			if (!isThenable(returned)) return;
-			console.error(
-				`package extension ${name} must handle its settings synchronously, but its onConfig hook returned a promise: ` +
-					"the tools were installed without waiting for it."
-			);
-			void Promise.resolve(returned).catch((error: unknown) => {
-				console.error(`package extension ${name} onConfig failed after it returned a promise:`, error);
-			});
-		} catch (error) {
-			console.error(`package extension ${name} rejected its settings:`, error);
-		}
-	}
-
-	private require(name: string): OwnExtension {
+	private require(name: string): Extension {
 		const extension = this.find(name);
 		if (extension === undefined) throw new Error(`Unknown package extension ${JSON.stringify(name)}.`);
 		return extension;
@@ -659,7 +823,10 @@ export async function extensionResponse(
 	}
 	const config = await extensions.config(name);
 	try {
-		const answer = await handle(request, { config, subpath, run: hooks.run, waitUntil: hooks.waitUntil });
+		const answer = await handle(
+			request,
+			{ subpath, run: hooks.run, waitUntil: hooks.waitUntil, config }
+		);
 		if (answer instanceof Response) return answer;
 		return Response.json({ error: "the extension's fetch returned no Response" }, { status: 500 });
 	} catch (error) {
@@ -681,14 +848,14 @@ const BUNDLED_KEY = "__ownagentExtensions";
 const SPECS_KEY = "__ownagentExtensionSpecs";
 
 /** An extension module's namespace, or the extension itself, as a bundle entry writes it. */
-function extensionOf(value: unknown): OwnExtension | undefined {
+function extensionOf(value: unknown): Extension | undefined {
 	if (typeof value !== "object" || value === null) return undefined;
 	const namespace = value as { name?: unknown; default?: unknown; extension?: unknown };
-	if (typeof namespace.name === "string" && namespace.name !== "") return namespace as unknown as OwnExtension;
+	if (typeof namespace.name === "string" && namespace.name !== "") return namespace as unknown as Extension;
 	for (const candidate of [namespace.default, namespace.extension]) {
 		if (typeof candidate === "object" && candidate !== null) {
 			const named = (candidate as { name?: unknown }).name;
-			if (typeof named === "string" && named !== "") return candidate as OwnExtension;
+			if (typeof named === "string" && named !== "") return candidate as Extension;
 		}
 	}
 	return undefined;
@@ -699,10 +866,10 @@ function extensionOf(value: unknown): OwnExtension | undefined {
  * put on `globalThis` before the runtime started. A bundle without `--ext` finds
  * nothing and carries none.
  */
-export function bundledExtensions(): readonly OwnExtension[] {
+export function bundledExtensions(): readonly Extension[] {
 	const bundled = (globalThis as Record<string, unknown>)[BUNDLED_KEY];
 	if (!Array.isArray(bundled)) return [];
-	const extensions: OwnExtension[] = [];
+	const extensions: Extension[] = [];
 	for (const [index, value] of bundled.entries()) {
 		const extension = extensionOf(value);
 		if (extension === undefined) {
@@ -714,7 +881,7 @@ export function bundledExtensions(): readonly OwnExtension[] {
 }
 
 /** Hand extensions to `bundledExtensions()`; the generated entry does this, and so does a test. */
-export function setBundledExtensions(extensions: readonly OwnExtension[], specifiers: readonly string[] = []): void {
+export function setBundledExtensions(extensions: readonly Extension[], specifiers: readonly string[] = []): void {
 	(globalThis as Record<string, unknown>)[BUNDLED_KEY] = extensions;
 	(globalThis as Record<string, unknown>)[SPECS_KEY] = [...specifiers];
 }

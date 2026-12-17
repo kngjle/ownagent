@@ -8,6 +8,11 @@
 //  - `GET /threads/:id` 가 실제 대화(user 와 글이 있는 assistant)만, 최근 50개를 준다
 //    — 오래 도구를 부른 턴도 50개 창을 잡아먹지 않고, `?limit` 은 대화 메시지를 센다.
 //  - `/run`·`/threads`·`/health` 의 응답 코드.
+//  - `requestOrigin`: 프록시 헤더(`X-Forwarded-Proto`/`Host`)가 요청 자신의 주소를 이기고,
+//    라우트가 그 주소를 `observeUrl` 로 에이전트에 먼저 알린다(헬스체크·프리플라이트 제외).
+//    그 주소는 토큰을 통과한 요청만 알린다: 토큰 없는 요청과 인증 없는 `/ext/<name>` 은
+//    401·정상 응답으로 답할 뿐 주소를 바꾸지 못한다(`X-Forwarded-Host` 스푸핑 방지).
+//    주소를 알리다 실패해도 본래 요청은 그대로 답한다(주소는 모른 채로 남고 다음 요청이 다시 읽는다).
 import {
 	AgUiStream,
 	agUiMessages,
@@ -16,7 +21,7 @@ import {
 	CONVERSATION_ID
 } from "../src/agent/agui.ts";
 import { Agent } from "../src/agent/core.ts";
-import { handle } from "../src/agent/routes.ts";
+import { handle, requestOrigin } from "../src/agent/routes.ts";
 import { modelsFor } from "../src/agent/models.ts";
 
 let passed = 0;
@@ -681,6 +686,187 @@ check("모르는 경로는 404", unknown.status === 404, String(unknown.status))
 
 const preflight = await handle(new Request("https://a/run", { method: "OPTIONS" }), env, agent, ownership);
 check("프리플라이트는 204", preflight.status === 204, String(preflight.status));
+
+// ── 요청 주소(origin) ────────────────────────────────────────────────
+// An extension registers a webhook at, or writes a link from, the origin the
+// agent answered on — not the address a reverse proxy forwarded to.
+{
+	const forwarded = (url, headers) => requestOrigin(new Request(url, { headers }));
+	check(
+		"프록시 헤더가 있으면 그 주소를 쓴다",
+		forwarded("http://localhost:8787/models", { "x-forwarded-proto": "https", "x-forwarded-host": "assist.example.com" }) ===
+			"https://assist.example.com"
+	);
+	check(
+		"쉼표로 이어진 헤더는 첫 값이다",
+		forwarded("http://localhost:8787/models", {
+			"x-forwarded-proto": "https, http",
+			"x-forwarded-host": "assist.example.com, internal:8787"
+		}) === "https://assist.example.com"
+	);
+	check(
+		"기본 포트는 지운다",
+		forwarded("http://a/models", { "x-forwarded-proto": "https", "x-forwarded-host": "assist.example.com:443" }) === "https://assist.example.com"
+	);
+	check(
+		"알 수 없는 프로토콜이면 요청 자신의 주소다",
+		forwarded("http://localhost:8787/models", { "x-forwarded-proto": "ftp", "x-forwarded-host": "assist.example.com" }) ===
+			"http://localhost:8787"
+	);
+	check(
+		"호스트만 있으면 요청 자신의 주소다",
+		forwarded("http://localhost:8787/models", { "x-forwarded-host": "assist.example.com" }) === "http://localhost:8787"
+	);
+	check("헤더가 없으면 요청 자신의 주소다", requestOrigin(new Request("https://a/models")) === "https://a", requestOrigin(new Request("https://a/models")));
+
+	const seen = [];
+	const watcher = {
+		...agent,
+		observeUrl: async (url) => {
+			seen.push(url);
+		}
+	};
+	await handle(
+		new Request("http://localhost:8787/models", {
+			headers: { ...auth, "x-forwarded-proto": "https", "x-forwarded-host": "assist.example.com" }
+		}),
+		env,
+		watcher,
+		ownership
+	);
+	check("라우트가 요청의 공개 주소를 에이전트에 알린다", seen.at(-1) === "https://assist.example.com", JSON.stringify(seen));
+
+	await handle(
+		new Request("https://a/run", {
+			method: "POST",
+			headers: auth,
+			body: JSON.stringify({ threadId: "t1", runId: "r1", messages: [{ role: "user", content: "안녕" }] })
+		}),
+		env,
+		watcher,
+		ownership
+	);
+	check("실행도 주소를 먼저 알린 뒤 시작한다", seen.at(-1) === "https://a" && seen.length === 2, JSON.stringify(seen));
+
+	await handle(new Request("https://a/health"), env, watcher, ownership);
+	await handle(new Request("https://a/run", { method: "OPTIONS" }), env, watcher, ownership);
+	await handle(new Request("https://a/nope"), env, watcher, ownership);
+	check("헬스체크·프리플라이트·모르는 경로는 주소를 알리지 않는다", seen.length === 2, JSON.stringify(seen));
+
+	// ── 주소는 토큰을 통과한 요청만 정한다 ─────────────────────────────
+	// `X-Forwarded-Host` is what a stranger would set to point an extension's
+	// webhook URL or written link at a host of their choosing.
+	const spoof = { "x-forwarded-proto": "https", "x-forwarded-host": "evil.example.com" };
+	const spoofModels = await handle(new Request("https://a/models", { headers: spoof }), env, watcher, ownership);
+	check("토큰 없는 /models 는 401", spoofModels.status === 401, String(spoofModels.status));
+	check("토큰 없는 /models 는 주소를 알리지 않는다", seen.length === 2, JSON.stringify(seen));
+
+	const spoofRun = await handle(
+		new Request("https://a/run", {
+			method: "POST",
+			headers: { ...spoof, "content-type": "application/json" },
+			body: JSON.stringify({ threadId: "t1", runId: "r1", messages: [{ role: "user", content: "안녕" }] })
+		}),
+		env,
+		watcher,
+		ownership
+	);
+	check(
+		"토큰 없는 /run 은 401 이고 주소를 알리지 않는다",
+		spoofRun.status === 401 && seen.length === 2,
+		`${spoofRun.status} ${JSON.stringify(seen)}`
+	);
+
+	const spoofThreads = await handle(new Request("https://a/threads", { headers: spoof }), env, watcher, ownership);
+	check(
+		"토큰 없는 /threads 도 주소를 알리지 않는다",
+		spoofThreads.status === 401 && seen.length === 2,
+		`${spoofThreads.status} ${JSON.stringify(seen)}`
+	);
+
+	// An extension's own route is open on purpose — a webhook sender cannot carry
+	// the token — so the request reaches the extension untouched and names no
+	// address: the agent's address is the owner's, not a caller's.
+	const served = [];
+	const extensions = {
+		serve: async (name, request, subpath) => {
+			served.push({ name, subpath, host: request.headers.get("x-forwarded-host") });
+			return Response.json({ ok: true });
+		}
+	};
+	const extSpoof = await handle(
+		new Request("http://localhost:8787/ext/hello/hook", { method: "POST", headers: spoof }),
+		env,
+		watcher,
+		ownership,
+		extensions
+	);
+	check(
+		"/ext 요청은 확장에 그대로 가고 주소는 그대로다",
+		extSpoof.ok && served.length === 1 && served[0].name === "hello" && served[0].subpath === "/hook" && seen.length === 2,
+		JSON.stringify({ served, seen })
+	);
+
+	// Past the gate the address is the owner's, and the newest one an owner's
+	// request showed is what the extensions get.
+	const ownerCall = await handle(
+		new Request("https://a/models", {
+			headers: { ...auth, "x-forwarded-proto": "https", "x-forwarded-host": "real.example.com" }
+		}),
+		env,
+		watcher,
+		ownership
+	);
+	check(
+		"토큰이 있는 요청은 주소를 갱신한다",
+		ownerCall.ok && seen.at(-1) === "https://real.example.com" && seen.length === 3,
+		JSON.stringify(seen)
+	);
+
+	// `npm run dev` has no `AUTH_TOKEN`: there is no gate to pass, so a request
+	// reaching a route records its address exactly as before.
+	const devSeen = [];
+	const devWatcher = { ...agent, observeUrl: async (url) => devSeen.push(url) };
+	const devModels = await handle(new Request("http://localhost:8787/models", { headers: spoof }), {}, devWatcher, ownership);
+	check(
+		"AUTH_TOKEN 이 없으면 주소를 그대로 기록한다",
+		devModels.ok && devSeen.length === 1 && devSeen[0] === "https://evil.example.com",
+		JSON.stringify(devSeen)
+	);
+
+	// The address is a courtesy to the extensions, never part of the answer: a
+	// switch list that cannot be read right now (a Firestore query that timed out)
+	// must not turn a `/models` or a `/run` into a 500. The address stays unknown,
+	// and the next request reads it again.
+	const downAgent = {
+		...agent,
+		observeUrl: async () => {
+			throw new Error("extension store is unreachable");
+		}
+	};
+	const downModels = await handle(new Request("https://a/models", { headers: { ...auth, ...spoof } }), env, downAgent, ownership);
+	const downModelsBody = await downModels.json();
+	check(
+		"주소 조회가 실패해도 /models 는 그대로 답한다",
+		downModels.ok && Array.isArray(downModelsBody.models) && downModelsBody.models.length > 0,
+		`${downModels.status} ${JSON.stringify(downModelsBody).slice(0, 80)}`
+	);
+	const downRun = await handle(
+		new Request("https://a/run", {
+			method: "POST",
+			headers: auth,
+			body: JSON.stringify({ threadId: "t1", runId: "r1", messages: [{ role: "user", content: "안녕" }] })
+		}),
+		env,
+		downAgent,
+		ownership
+	);
+	check(
+		"주소 조회가 실패해도 /run 은 실행된다",
+		downRun.ok && (downRun.headers.get("Content-Type") ?? "").startsWith("text/event-stream"),
+		String(downRun.status)
+	);
+}
 
 console.log(`\n${passed} 통과, ${failures.length} 실패`);
 if (failures.length > 0) {
