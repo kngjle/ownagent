@@ -163,6 +163,13 @@ function workerApi(env: Env): AgentApi {
 		// The run itself stays in the object: its `ctx.waitUntil` is what keeps it
 		// going once the Worker has answered, so this is RPC that returns at once.
 		startRun: (run) => agentFor(env).startRun(run),
+		setMaxTurns: async (maxTurns: number | null): Promise<SettingsView> => {
+			const agent = agentFor(env);
+			const view = await agent.agent.setMaxTurns(maxTurns);
+			// Update the harness defaults for new conversations
+			agent.defaults.maxTurns = maxTurns;
+			return view;
+		},
 		// A subscription is a stream, so it goes through the object's `fetch()`
 		// like a run's answer does; the request's abort signal follows the client.
 		subscribeThread: (id, signal) =>
@@ -218,7 +225,7 @@ export class Agent extends DurableObject<Env> {
 	 * `harness` holds this object, so a model chosen in the web UI is the model
 	 * the next conversation is created on.
 	 */
-	defaults: { model?: { provider: string; id: string } } = {};
+	defaults: { model?: { provider: string; id: string }; maxTurns?: number | null } = {};
 
 	/** pi's storage over this object's SQLite, kept so a snapshot can read it. */
 	storage: Storage | undefined;
@@ -280,10 +287,11 @@ export class Agent extends DurableObject<Env> {
 			.catch(() => undefined);
 	}
 
-	/** The model a new session starts with, as pi's own ref; none until one is set up. */
+	/** The model and maxTurns a new session starts with; none until set up. */
 	private applyDefaults(): void {
 		const model = this.catalog.defaultModel;
 		this.defaults.model = model === undefined ? undefined : { provider: model.provider, id: model.id };
+		this.defaults.maxTurns = this.modelSettings.view().maxTurns;
 	}
 
 	/** pi's storage, opening the harness first when nothing has needed it yet. */

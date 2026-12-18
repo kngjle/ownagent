@@ -96,6 +96,8 @@ export interface AgentApi {
 	setProvider(id: string, change: ProviderChange): Promise<SettingsView>;
 	/** `POST /settings/model`: the model a new conversation starts on. */
 	setDefaultModel(model: string): Promise<SettingsView>;
+	/** `POST /settings/max-turns`: the maximum tool rounds per run. */
+	setMaxTurns(maxTurns: number | null): Promise<SettingsView>;
 	/** `GET /threads`: the newest threads, each with the conversation behind it. */
 	listThreads(): Promise<ThreadInfo[]>;
 	/** `GET /extensions`: the bundled package extensions and the MCP servers, as one list. */
@@ -373,6 +375,20 @@ export async function handle(
 		}
 		try {
 			return Response.json(await agent.setDefaultModel(body.value.model));
+		} catch (error) {
+			return Response.json({ error: message(error) }, { status: 400 });
+		}
+	}
+
+	if (url.pathname === "/settings/max-turns" && request.method === "POST") {
+		const body = await jsonBody(request);
+		if ("error" in body) return Response.json({ error: body.error }, { status: 400 });
+		const maxTurns = body.value.maxTurns;
+		if (maxTurns !== null && (!Number.isInteger(maxTurns) || maxTurns < 1)) {
+			return Response.json({ error: "maxTurns must be a positive integer or null" }, { status: 400 });
+		}
+		try {
+			return Response.json(await agent.setMaxTurns(maxTurns));
 		} catch (error) {
 			return Response.json({ error: message(error) }, { status: 400 });
 		}

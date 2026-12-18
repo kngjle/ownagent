@@ -368,6 +368,11 @@ export class Agent {
 		return this.requiredSettings().setDefaultModel(model);
 	}
 
+	/** `POST /settings/max-turns`: the maximum tool rounds per run. */
+	async setMaxTurns(maxTurns: number | null): Promise<SettingsView> {
+		return this.requiredSettings().setMaxTurns(maxTurns);
+	}
+
 	/** Read the saved provider settings into the catalog; a runtime calls this at start-up. */
 	async restoreSettings(): Promise<void> {
 		await this.options.settings?.load();

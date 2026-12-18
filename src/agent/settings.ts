@@ -30,10 +30,12 @@ export interface AgentSettings {
 	readonly providers: Partial<Record<ProviderId, ProviderRecord>>;
 	/** The model a new conversation starts on; `""` means the first offered one. */
 	readonly defaultModel: string;
+	/** Maximum tool rounds per run (per conversation). `null` means no limit. */
+	readonly maxTurns: number | null;
 }
 
 /** A deployment nobody has set up yet. */
-export const EMPTY_SETTINGS: AgentSettings = { providers: {}, defaultModel: "" };
+export const EMPTY_SETTINGS: AgentSettings = { providers: {}, defaultModel: "", maxTurns: 50 };
 
 /** What a turn says when it has no model to run on. */
 export const NO_MODEL_MESSAGE =
@@ -89,7 +91,10 @@ export function normalizeSettings(value: unknown): AgentSettings {
 		providers[provider.id] = { enabled, apiKey };
 	}
 	const defaultModel = typeof record.defaultModel === "string" ? record.defaultModel.trim() : "";
-	return { providers, defaultModel };
+	const maxTurns = typeof record.maxTurns === "number" && Number.isInteger(record.maxTurns) && record.maxTurns >= 1
+		? record.maxTurns
+		: record.maxTurns === null ? null : 50;
+	return { providers, defaultModel, maxTurns };
 }
 
 /** The settings a stored JSON document holds; a bad one is an unset deployment. */
@@ -173,6 +178,8 @@ export interface SettingsView {
 	readonly defaultModel: string;
 	/** The models the set-up providers offer, for the picker. */
 	readonly models: readonly ModelInfo[];
+	/** Maximum tool rounds per run (per conversation). `null` means no limit. */
+	readonly maxTurns: number | null;
 }
 
 /** What `POST` or `PUT /settings/providers/:id` takes. */
@@ -241,7 +248,8 @@ export class ModelSettings {
 		return {
 			providers,
 			defaultModel: this.options.catalog.defaultModel?.id ?? "",
-			models: this.options.catalog.models
+			models: this.options.catalog.models,
+			maxTurns: this.current.maxTurns
 		};
 	}
 
@@ -261,7 +269,8 @@ export class ModelSettings {
 		const next: ProviderRecord = { enabled: needsKey && apiKey === "" ? false : enabled, apiKey };
 		await this.save({
 			providers: { ...this.current.providers, [provider]: next },
-			defaultModel: this.current.defaultModel
+			defaultModel: this.current.defaultModel,
+			maxTurns: this.current.maxTurns
 		});
 		return this.view();
 	}
@@ -273,7 +282,16 @@ export class ModelSettings {
 		if (this.options.catalog.resolve(id) === undefined) {
 			throw new Error(`Unknown model ${JSON.stringify(id)}: switch on a provider it runs on first.`);
 		}
-		await this.save({ providers: this.current.providers, defaultModel: id });
+		await this.save({ providers: this.current.providers, defaultModel: id, maxTurns: this.current.maxTurns });
+		return this.view();
+	}
+
+	/** `POST /settings/max-turns`: the maximum tool rounds per run. */
+	async setMaxTurns(maxTurns: number | null): Promise<SettingsView> {
+		if (maxTurns !== null && (!Number.isInteger(maxTurns) || maxTurns < 1)) {
+			throw new Error("maxTurns must be a positive integer or null");
+		}
+		await this.save({ ...this.current, maxTurns });
 		return this.view();
 	}
 

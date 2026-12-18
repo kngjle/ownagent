@@ -583,6 +583,12 @@ details[open]>summary{margin-bottom:8px}
       <input id="custom-model" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
        aria-label="Custom model id" placeholder="Enter model ID">
      </div>
+     <div id="max-turns-wrap" class="model-custom-wrap">
+      <label class="mcp-field"><span>Max turns per run <em>(null = unlimited)</em></span>
+       <input id="max-turns" type="number" min="1" placeholder="50" autocomplete="off">
+      </label>
+      <p class="mcp-hint">Maximum tool rounds per run. Leave empty for no limit.</p>
+     </div>
     </div>
    </div>
   </div>
@@ -633,7 +639,8 @@ var column=document.getElementById("column"),logEl=document.getElementById("log"
     extAddHeaderButton=document.getElementById("ext-add-header"),
     extAddButton=document.getElementById("ext-add-open"),extCancelButton=document.getElementById("ext-cancel"),
     extMessage=document.getElementById("ext-msg"),
-    failTip=document.getElementById("run-failure-tip");
+    failTip=document.getElementById("run-failure-tip"),
+    maxTurnsInput=document.getElementById("max-turns");
 var threadId=uuid(),threads=[],busy=false,pending=null,state={},stick=true;
 /* The open thread's live side: the subscription following it, the panel the
    running turn draws into, the retry that reopens the stream after a drop, and
@@ -1639,6 +1646,15 @@ function loadModels(){
         syncCustomField();
       }
     });
+  }).then(function(){
+    // Also load maxTurns setting after models load
+    return fetch("/settings",{headers:headers()}).then(function(r){
+      if(r.ok)return r.json().then(function(s){
+        if(s.maxTurns!==undefined && maxTurnsInput){
+          maxTurnsInput.value = s.maxTurns === null ? "" : s.maxTurns;
+        }
+      });
+    }).catch(function(){});
   }).catch(function(){});
 }
 /* Enter in the custom field is its whole gesture: the id is applied, saved and
@@ -1648,6 +1664,20 @@ customModel.addEventListener("keydown",function(ev){
     ev.preventDefault();
     applyCustomModel();
   }
+});
+/* Blur on maxTurns saves it. */
+maxTurnsInput.addEventListener("blur",function(){
+  var val=maxTurnsInput.value.trim();
+  var maxTurns=val===""?null:parseInt(val,10);
+  if(maxTurns!==null&&(!Number.isInteger(maxTurns)||maxTurns<1)){
+    providerMsg("Max turns must be a positive integer or empty",true);
+    maxTurnsInput.focus();return;
+  }
+  api("POST","/settings/max-turns",{maxTurns:maxTurns}).then(function(){
+    providerMsg("Max turns saved",false);
+  }).catch(function(err){
+    providerMsg(err.message,true);
+  });
 });
 /* Remember the pick as this deployment's default, so a new chat and every
    caller without a model of its own (an extension, Slack) start on it. */
